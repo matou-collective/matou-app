@@ -176,6 +176,7 @@ import { getMembershipSchemaSaid } from 'src/lib/clientConfig';
 import { hasMembershipCredential } from 'src/lib/membership';
 import { setBackendIdentity, getSyncStatus, getProfiles } from 'src/lib/api/client';
 import { secureStorage } from 'src/lib/secureStorage';
+import { useSpaceFallback } from 'src/composables/useSpaceFallback';
 import { version as appVersion } from '../../../package.json';
 import { KIT } from 'src/generated/kit';
 import kitLogo from 'src/assets/kit/logo.png';
@@ -439,6 +440,42 @@ function stopSyncPolling() {
   }
 }
 
+/**
+ * Run the first steward's space-creation fallback (#534) inside the recovery
+ * checks (#862). On a `created`/`joined` outcome the fallback's own
+ * `recordSpacesLocally` has already re-set the backend identity with the newly
+ * recorded IDs; we re-set it here too (mirroring Check 2's mode) so the
+ * community-space check below is guaranteed to see them. Any other outcome
+ * (`not-steward`, `already-recorded`, `no-content-layer`, `no-descriptor`,
+ * `refused`, `unreachable`) falls through to today's behaviour. Best-effort:
+ * never throws into the checks.
+ */
+async function runSpaceFallbackForRecovery() {
+  try {
+    const action = await useSpaceFallback().run();
+    if (
+      action.action === 'fallback' &&
+      (action.result.outcome === 'created' || action.result.outcome === 'joined')
+    ) {
+      const mnemonic = await secureStorage.getItem('matou_mnemonic');
+      const aid = identityStore.currentAID?.prefix;
+      if (mnemonic && aid) {
+        await setBackendIdentity({
+          aid,
+          mnemonic,
+          orgAid: appStore.orgAid ?? undefined,
+          communitySpaceId: action.result.spaces.communitySpaceId,
+          readOnlySpaceId: action.result.spaces.readOnlySpaceId,
+          adminSpaceId: action.result.spaces.adminSpaceId,
+          ...(isLinkFlow.value ? { mode: 'link' } : {}),
+        });
+      }
+    }
+  } catch (err) {
+    console.warn('[WelcomeOverlay] Space-creation fallback deferred:', err);
+  }
+}
+
 async function runRecoveryChecks() {
   // Check 1: Identity recovered — already true (we're on this screen)
   const identityCheck = findCheck('identity');
@@ -492,6 +529,22 @@ async function runRecoveryChecks() {
     backendCheck.error = 'Failed to reach backend';
     return;
   }
+
+  // The first steward's space-creation fallback (#534), reached here for the
+  // recovery/link checks (#862). A founder recovering on a fresh install against
+  // a descriptor whose any-sync block names no space IDs would dead-end on the
+  // community-space check below: the restart path (boot/keri.ts) is the only
+  // other caller, which is why "quit and reopen" is the workaround. Running it
+  // here fixes recovery without a restart.
+  //
+  // The fallback is strongly gated: it creates and records the three spaces only
+  // when the descriptor names any-sync-but-no-IDs AND the wallet holds a steward
+  // credential; every other posture (no content layer, IDs already recorded, no
+  // steward credential) is a no-op, so a non-steward and an already-recorded
+  // descriptor see today's behaviour untouched (AC2/AC3). Best-effort: a failure
+  // is swallowed and we fall through to the check unchanged — it never throws
+  // into the checks, so the existing failure shows and Retry still works.
+  await runSpaceFallbackForRecovery();
 
   // Check 3: Community space access
   // The backend may need time after identity setup to derive keys and sync spaces,

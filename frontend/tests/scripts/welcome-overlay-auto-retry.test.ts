@@ -83,6 +83,14 @@ vi.mock('src/lib/clientConfig', () => ({
   getMembershipSchemaSaid: async () => MEMBERSHIP_SCHEMA,
 }));
 
+// The recovery checks now run the first-steward space-creation fallback (#862)
+// before the community-space check. It is orthogonal to the auto-retry
+// behaviour under test here; stub it to a fast no-op so these tests stay
+// deterministic (the real composable is covered by its own tests).
+vi.mock('src/composables/useSpaceFallback', () => ({
+  useSpaceFallback: () => ({ run: async () => ({ action: 'none', reason: 'no-descriptor' }) }),
+}));
+
 vi.mock('src/lib/keri/client', () => ({
   useKERIClient: () => ({
     getSignifyClient: () => ({
