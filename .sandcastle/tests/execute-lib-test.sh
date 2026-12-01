@@ -300,16 +300,28 @@ grep -q 'limit-failover' "$tmp/db.log" || fail "the limit failover must be trace
 pass=$((pass+1))
 
 reset
+rm -f "$CLAUDE_LIMIT_MARKER"-*
+unset CLAUDE_TOKEN_PRIMARY
+export SWARM_HOST=test-host-07
 fixture default '1
 Claude AI usage limit reached|1799999999'
-CLAUDE_CODE_OAUTH_TOKEN_B=standby-token run
+CLAUDE_CODE_OAUTH_TOKEN=primary-token CLAUDE_CODE_OAUTH_TOKEN_B=standby-token run
 [ "$RC" = "$EXECUTE_RC_STOP" ] || fail "both windows exhausted must PARK (exit 0), never red — got $RC"
 [ "$SWARM_EXIT_REASON" = "claude-limit-parked" ] || fail "reason should be claude-limit-parked, got '$SWARM_EXIT_REASON'"
-grep -q 'BOTH Claude accounts limited' "$NOTIFY_LOG" || fail "the park must name both accounts: $(cat "$NOTIFY_LOG")"
-grep -qi 'hourglass' "$NOTIFY_LOG" || fail "a limit park is a quiet notice, not an alarm"
+# #402: with both accounts limited the host has NO usable account — the LOUDER
+# escalation (a rotating_light alarm, not the quiet hourglass), naming the host
+# and BOTH accounts by fingerprint, and surfacing the standby as a likely-shared
+# limit that gave no cover.
+grep -qi 'rotating_light' "$NOTIFY_LOG" || fail "#402: a no-usable-account park must be a LOUDER alarm, not a quiet hourglass: $(cat "$NOTIFY_LOG")"
+grep -q 'NO usable Claude account' "$NOTIFY_LOG" || fail "#402: the park must name the no-usable-account condition: $(cat "$NOTIFY_LOG")"
+grep -q 'test-host-07' "$NOTIFY_LOG" || fail "#402: the park must name the host: $(cat "$NOTIFY_LOG")"
+grep -qi 'likely share\|gave no extra capacity' "$NOTIFY_LOG" || fail "#402: the standby must be reported as giving no cover (likely-shared limit): $(cat "$NOTIFY_LOG")"
+fpA="$(printf '%s' primary-token | sha256sum | cut -c1-12)"
+fpB="$(printf '%s' standby-token | sha256sum | cut -c1-12)"
+grep -q "$fpA" "$NOTIFY_LOG" || fail "#402: the park must name account A by fingerprint: $(cat "$NOTIFY_LOG")"
+grep -q "$fpB" "$NOTIFY_LOG" || fail "#402: the park must name the standby account B by fingerprint: $(cat "$NOTIFY_LOG")"
 # #200: the limit marker is keyed by the exhausted account's token fingerprint
 # (B, after the failover), not a single host-global path.
-fpB="$(printf '%s' standby-token | sha256sum | cut -c1-12)"
 [ -f "${CLAUDE_LIMIT_MARKER}-${fpB}" ] || fail "the park must stamp the fingerprinted limit marker"
 # #100: the park edge is recorded per account — the marker names the exhausted
 # account (B, after the failover) and swarm.db carries the paired park event.
@@ -320,13 +332,33 @@ grep -q "limit-pause|park account=B fp=${fpB}" "$tmp/db.log" || fail "the park e
 # #200). Force the active account back to A so this run flips A→B and lands on
 # B's still-fresh marker (in production the run-swarm limit gate stops the
 # re-entry before execute-lib even runs; here we drive the path directly).
-before="$(grep -c hourglass "$NOTIFY_LOG" || true)"
+before="$(grep -c rotating_light "$NOTIFY_LOG" || true)"
 printf 'A' > "$CLAUDE_ACTIVE_MARKER"
 rm -f "$tmp/attempts"; SWARM_EXIT_REASON=""
-CLAUDE_CODE_OAUTH_TOKEN_B=standby-token run
-[ "$(grep -c hourglass "$NOTIFY_LOG" || true)" = "$before" ] \
+CLAUDE_CODE_OAUTH_TOKEN=primary-token CLAUDE_CODE_OAUTH_TOKEN_B=standby-token run
+[ "$(grep -c rotating_light "$NOTIFY_LOG" || true)" = "$before" ] \
   || fail "a second park of the same (already-parked) account inside the hour must not re-post"
 pass=$((pass+1))
+
+# ── 4b. #402: a SINGLE-account host keeps the QUIET hourglass park ───────────
+# No standby to have failed, so the limit is a routine window reset, not a
+# no-usable-account alarm — but the notice still names the host and the account
+# by fingerprint.
+reset
+rm -f "$CLAUDE_LIMIT_MARKER"-*
+unset CLAUDE_TOKEN_PRIMARY
+fixture default '1
+Claude AI usage limit reached|1799999999'
+CLAUDE_CODE_OAUTH_TOKEN=solo-token CLAUDE_CODE_OAUTH_TOKEN_B="" run
+[ "$SWARM_EXIT_REASON" = "claude-limit-parked" ] || fail "#402: a single-account limit must park, got '$SWARM_EXIT_REASON'"
+grep -qi 'hourglass' "$NOTIFY_LOG" || fail "#402: a single-account park stays a QUIET hourglass: $(cat "$NOTIFY_LOG")"
+grep -qi 'rotating_light' "$NOTIFY_LOG" && fail "#402: a single-account park must NOT be the no-usable-account alarm: $(cat "$NOTIFY_LOG")"
+grep -q 'NO usable Claude account' "$NOTIFY_LOG" && fail "#402: a single-account host has not lost a standby: $(cat "$NOTIFY_LOG")"
+grep -q 'test-host-07' "$NOTIFY_LOG" || fail "#402: the single-account park must name the host: $(cat "$NOTIFY_LOG")"
+fpSolo="$(printf '%s' solo-token | sha256sum | cut -c1-12)"
+grep -q "$fpSolo" "$NOTIFY_LOG" || fail "#402: the single-account park must name the account by fingerprint: $(cat "$NOTIFY_LOG")"
+pass=$((pass+1))
+unset SWARM_HOST
 
 # auth is checked BEFORE limit: a log carrying both shapes is an auth death, so
 # it never waits out a reset that will never come

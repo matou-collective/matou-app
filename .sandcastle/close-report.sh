@@ -17,6 +17,16 @@
 #         1 = gates refused the close (envelope+violations posted, NOT closed),
 #             OR gates passed but the close PATCH failed / did not stick — the
 #             envelope is posted saying so, the issue stays OPEN (#20).
+#
+# git_net (#401/#403): this script runs in the WORKER SANDBOX, not the host, so
+# it is not covered by the host entry point's git_net_guard arming. Its OWN git
+# network calls — the gate_head fetches below — are bounded anyway: they route
+# through git_net (defined via landing-lib.sh's sourcing of git-net-lib.sh), so
+# a fetch wedged in connect/TLS/a credential helper is ended by the wall-clock
+# ceiling rather than hanging the close. What git_net CANNOT reach is a git
+# network call the agent itself makes INSIDE its claude session (its own
+# `git push`/`fetch`): those run under the agent, not this script, and the
+# sandbox git hang gap stays as #393/#401 "what is not fixed" records it.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -95,7 +105,7 @@ pr_number="" pr_no_pr="" pr_merged="" pr_superseded=""
 if [ "$landing" = pr ]; then
   if pr_number="$(landing_merged_pr_for "$issue")"; then
     pr_merged=1
-    git -C "$root" fetch --quiet origin main 2>/dev/null || true   # so main carries the merge
+    git_net -C "$root" fetch --quiet origin main 2>/dev/null || true   # so main carries the merge
   elif pr_superseded="$(landing_superseded_by_pr_for "$issue")" && [ -n "$pr_superseded" ]; then
     # #151: a multi-host race let ANOTHER host win this ticket — its PR merged and
     # `closes #$issue` closed the issue on a branch other than agent/issue-$issue,
@@ -111,7 +121,7 @@ if [ "$landing" = pr ]; then
       # Make the PR head resolvable locally for merge-base (it may be a branch
       # this checkout never fetched); best-effort, gate 1 fails loud if absent.
       git -C "$root" rev-parse -q --verify "$pr_head_sha^{commit}" >/dev/null 2>&1 ||
-        git -C "$root" fetch --quiet origin "$(landing_branch_for "$issue")" 2>/dev/null || true
+        git_net -C "$root" fetch --quiet origin "$(landing_branch_for "$issue")" 2>/dev/null || true
       gate_head="$pr_head_sha"
     fi
   else
@@ -139,7 +149,7 @@ else
         # loud) rather than a false close, and by a late re-run the host will have
         # landed `main` anyway.
         git -C "$root" rev-parse -q --verify "origin/$wb^{commit}" >/dev/null 2>&1 ||
-          git -C "$root" fetch --quiet origin "$wb" 2>/dev/null || true
+          git_net -C "$root" fetch --quiet origin "$wb" 2>/dev/null || true
         if git -C "$root" rev-parse -q --verify "origin/$wb^{commit}" >/dev/null 2>&1; then
           gate_head="origin/$wb"
           # PRE-land: gate 1 verified the pushed worker branch, NOT main — the
@@ -163,7 +173,7 @@ else
         # origin/main — today's safe refusal, never a false close. The fetch time
         # is carried into the gate-1 refusal message (CR_HEAD_FETCHED_AT) so a
         # future stall is diagnosable from the message alone.
-        if git -C "$root" fetch --quiet origin main 2>/dev/null; then
+        if git_net -C "$root" fetch --quiet origin main 2>/dev/null; then
           live="$(git -C "$root" rev-parse -q --verify FETCH_HEAD 2>/dev/null || true)"
           if [ -n "$live" ]; then
             gate_head="$live"
@@ -313,7 +323,25 @@ cr_review_invoke() {
   fi
   command -v claude >/dev/null 2>&1 || return 0
   local tools="${CR_REVIEW_ALLOWED_TOOLS:-Read,Grep,Glob,Bash(git diff:*),Bash(git show:*),Bash(git log:*),Bash(git status:*)}"
-  ( cd "$root" && timeout "${CR_REVIEW_TIMEOUT:-600}" claude -p --model "$SWARM_REVIEW_MODEL" \
+  # #397: deliver the Claude OAuth token to the reviewer child exactly as the
+  # claude-fence shim delivers it to the worker's own CLI. The `claude` on the
+  # sandbox PATH is the REAL CLI (the fence shim is not first on PATH for a
+  # subprocess spawned from within the worker session), and the worker's token is
+  # NOT exported into the child's env — #198 moved it out of `docker run -e` into a
+  # read-only mounted secret FILE. So an un-helped `claude -p` ran UNAUTHENTICATED
+  # ("Not logged in", zero usage) and EVERY review skipped silently for weeks. Read
+  # the token from the same mounted secret the fence reads and hand it to the child
+  # env ONLY (never argv, never the inspectable container env). An operator-run
+  # token already in the env wins; an absent/empty secret leaves the child as-is —
+  # it then SKIPS loudly (the #397 visibility path), never fails CLOSED.
+  local tok="${CLAUDE_CODE_OAUTH_TOKEN:-}"
+  if [ -z "$tok" ]; then
+    local secret="${CLAUDE_FENCE_SECRET:-/run/secrets/claude_oauth_token}"
+    [ -s "$secret" ] && tok="$(cat "$secret" 2>/dev/null || true)"
+  fi
+  ( cd "$root"
+    [ -n "$tok" ] && export CLAUDE_CODE_OAUTH_TOKEN="$tok"
+    timeout "${CR_REVIEW_TIMEOUT:-600}" claude -p --model "$SWARM_REVIEW_MODEL" \
       --allowedTools "$tools" --output-format json < "$prompt_file" ) \
     > "$result" 2>"$log" || true
 }
@@ -321,13 +349,23 @@ cr_review_invoke() {
 # cr_post_review <normalised-json> <verdict> — post the review verdict + findings
 # on the thread, like the envelope (#197 AC). Best-effort: never fails the close.
 cr_post_review() {
-  local rjson="$1" verdict="$2" lines body emoji
+  local rjson="$1" verdict="$2" reason="${3:-}" lines body emoji
+  # #397: `unauthenticated` is NOT a review outcome — the reviewer could not run,
+  # so the gate SKIPS it. A skip must never masquerade as a verdict: post a loud
+  # "review SKIPPED — reviewer could not run (<reason>)" notice, never a verdict
+  # block, so six weeks of silent no-reviews can never look like reviews again.
+  if [ "$verdict" = unauthenticated ]; then
+    body=":fast_forward: **independent reviewer for #$issue — review SKIPPED** — the reviewer could not run (${reason:-unknown reason}). No second read happened; the close proceeded on the deterministic gates alone (#397). This is NOT a review verdict — the reviewer's auth / \`SWARM_REVIEW_MODEL\` on this host needs fixing so a real \`approve\`/\`reject\`/\`unsure\` comes back."
+    jq -n --arg b "$body" '{body:$b}' |
+      curl -sf -X POST -H "Authorization: token $token" -H "Content-Type: application/json" \
+        -d @- "$FORGEJO_API/issues/$issue/comments" >/dev/null 2>&1 || true
+    return 0
+  fi
   lines="$(cr_review_finding_lines "$rjson")"
   case "$verdict" in
     approve)         emoji=":white_check_mark:" ;;
     reject)          emoji=":no_entry:" ;;
     unsure)          emoji=":grey_question:" ;;
-    unauthenticated) emoji=":fast_forward:" ;;
     *)               emoji=":warning:" ;;
   esac
   body="$emoji **independent reviewer** for #$issue — verdict \`$verdict\`
@@ -382,7 +420,26 @@ if cr_review_enabled && [ "$gate_rc" -eq 0 ] && [ "$status" = success ] \
   review_json="$(cr_review_parse "$cr_review_result")"
   review_verdict="$(jq -r '.verdict // "malformed"' <<<"$review_json" 2>/dev/null || echo malformed)"
   review_lines="$(cr_review_finding_lines "$review_json")"
-  cr_post_review "$review_json" "$review_verdict"   # on the thread, like the envelope
+  review_skip_reason=""
+  [ "$review_verdict" = unauthenticated ] && review_skip_reason="$(cr_review_skip_reason "$cr_review_result")"
+  cr_post_review "$review_json" "$review_verdict" "$review_skip_reason"   # on the thread, like the envelope
+  # #397: a host-side marker so record-run-result.sh can count CONSECUTIVE skips
+  # per host and alarm (the reviewer silently skipping for weeks went unnoticed
+  # because a skip looked like a verdict). `ran` = any real verdict (approve/
+  # reject/unsure) or malformed (a reviewer that RAN and returned garbage) — all
+  # reset the counter; only `unauthenticated` (could-not-run) is a skip. Emitted to
+  # stdout AND the host-mounted sink, the same crossing the SANDCASTLE_ATTEMPT line
+  # uses (#2106), so a `| tail` on close-report's stdout cannot drop it.
+  case "$review_verdict" in
+    unauthenticated) cr_review_status=skipped ;;
+    *)               cr_review_status=ran ;;
+  esac
+  cr_review_line="SANDCASTLE_REVIEW issue=$issue status=$cr_review_status"
+  echo "$cr_review_line"
+  cr_rev_sink="${SANDCASTLE_ATTEMPT_SINK:-/run/host-attempts/attempts.log}"
+  cr_rev_sink_dir="$(dirname "$cr_rev_sink")"
+  [ -d "$cr_rev_sink_dir" ] && [ -w "$cr_rev_sink_dir" ] &&
+    printf '%s\n' "$cr_review_line" >> "$cr_rev_sink" 2>/dev/null || true
   case "$review_verdict" in
     approve) ;;  # proceed to the mode branch / direct close
     unauthenticated)
@@ -395,7 +452,7 @@ if cr_review_enabled && [ "$gate_rc" -eq 0 ] && [ "$status" = success ] \
       # than the pre-#197 world. Visible on stdout + the thread (cr_post_review
       # above), never a silent pass. Fail-CLOSED is retained for a reviewer that
       # genuinely ran and returned garbage (the malformed case below).
-      echo "close-report: the independent reviewer could not run (claude -p is not logged in, or wrote no output) — SKIPPING the reviewer gate, treated as an absent reviewer (#228/#2161)" ;;
+      echo "close-report: the independent reviewer could not run (${review_skip_reason:-reason unknown}) — SKIPPING the reviewer gate, treated as an absent reviewer (#228/#2161/#397). Diagnostic result: $cr_review_result, log: $cr_review_log" ;;
     reject)
       # The findings become the close's violation list, verbatim (#197).
       if [ -n "$review_lines" ]; then

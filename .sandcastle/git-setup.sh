@@ -17,6 +17,8 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$here/verdict-lib.sh"
 # shellcheck source=git-cred-lib.sh
 . "$here/git-cred-lib.sh"
+# shellcheck source=git-net-lib.sh
+. "$here/git-net-lib.sh"   # git_net (#401/#403) — layer a HARD wall-clock ceiling under the #53 retry posture below so a fetch/clone wedged in connect/TLS/a credential helper is ended rather than hanging the workdir setup (orthogonal to the retry: a timed-out op just retries like any other transport fault)
 : "${REPO_SLUG:?}"
 : "${FORGEJO_TOKEN:?}"
 
@@ -98,11 +100,11 @@ while :; do
       git config --bool core.bare false
     fi
     git remote set-url origin "$url"
-    git fetch origin main
+    git_net fetch origin main
     git checkout -f main
     git reset --hard origin/main
   else
-    git clone "$url" .
+    git_net clone "$url" .
   fi
   ) > "$git_log" 2>&1
   ec=$?

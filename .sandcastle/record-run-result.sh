@@ -121,6 +121,41 @@ jq -r 'if (.attemptsSink // "") != "" then .attemptsSink else .stdout // "" end'
       END { for (i = 0; i < n; i++) { iss = order[i]; print iss "\t" out[iss] "\t" com[iss] } }
     ' > "$markers" 2>/dev/null || true
 
+# #397: the independent reviewer SKIPPING silently for weeks (34 closes in a row
+# with verdict `unauthenticated`) went unnoticed because the sandbox has no
+# persistent state to count across closes and a skip rendered a verdict block, not
+# an alarm. Count CONSECUTIVE skips HERE, host-side, where per-host state persists:
+# close-report.sh emits one `SANDCASTLE_REVIEW issue=<N> status=<ran|skipped>`
+# marker per close (into the same host-mounted sink the SANDCASTLE_ATTEMPT line
+# uses). A review that RAN (any real verdict) resets the counter; a skip bumps it,
+# and once the run of skips crosses the threshold we raise the SAME :rotating_light:
+# alarm a red run does — fail-closed is not the ask (#2161), visibility is. Reads
+# the markers in order (close-report.sh runs once per iteration, in order), so
+# multiple closes in one run apply in sequence. Best-effort: a missing state dir or
+# notify just skips, never fails the run.
+review_skip_dir="${REVIEW_SKIP_STATE_DIR:-${HOST_CAPACITY_STATE_DIR:-$HOME/swarm/state}}"
+review_skip_file="$review_skip_dir/matou-swarm-review-skip-count"
+review_skip_threshold="${REVIEW_SKIP_ALARM_THRESHOLD:-3}"
+review_notify="${RECORD_REVIEW_NOTIFY:-$here/notify-mattermost.sh}"
+jq -r 'if (.attemptsSink // "") != "" then .attemptsSink else .stdout // "" end' "$payload" 2>/dev/null \
+  | grep -E '^SANDCASTLE_REVIEW issue=[0-9]+ status=(ran|skipped)' \
+  | while IFS= read -r rline; do
+      rstatus="${rline##*status=}"; rstatus="${rstatus%% *}"
+      if [ "$rstatus" = ran ]; then
+        rm -f "$review_skip_file" 2>/dev/null || true
+        continue
+      fi
+      count=0
+      [ -f "$review_skip_file" ] && count="$(cat "$review_skip_file" 2>/dev/null || echo 0)"
+      case "$count" in ''|*[!0-9]*) count=0 ;; esac
+      count=$((count + 1))
+      mkdir -p "$review_skip_dir" 2>/dev/null || true
+      printf '%s\n' "$count" > "$review_skip_file" 2>/dev/null || true
+      if [ "$count" -ge "$review_skip_threshold" ]; then
+        bash "$review_notify" ":rotating_light: **independent reviewer SKIPPED $count closes in a row on \`${SWARM_HOST:-this host}\`** — the close-report reviewer could not run $count consecutive times (#397). Closes are landing with no second read. Check the reviewer's auth (the claude OAuth secret) and \`SWARM_REVIEW_MODEL\` on this host." >/dev/null 2>&1 || true
+      fi
+    done
+
 # #200: the per-iteration account FINGERPRINT. The claude-fence shim prints one
 # `claude-account-fp=<fp>` protocol line per iteration (one claude invocation per
 # iteration — sub-agents run in-process and never re-invoke the shim), captured

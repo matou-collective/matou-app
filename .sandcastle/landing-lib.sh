@@ -24,6 +24,8 @@ if [ -z "${__SWARM_LANDING_LIB:-}" ]; then
 __SWARM_LANDING_LIB=1
 
 __landing_lib_here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=git-net-lib.sh
+. "$__landing_lib_here/git-net-lib.sh"   # git_net (#401/#403) — every fetch/push below runs under a HARD wall-clock ceiling so a call wedged in ANY phase (connect, TLS, a blocking credential helper) is ended rather than holding a host slot for the whole run limit. Sourced here so git_net is in scope for EVERY caller (run-swarm, close-report, land-pr), not only the one that armed the guard.
 # shellcheck source=forgejo-lib.sh
 . "$__landing_lib_here/forgejo-lib.sh"
 # shellcheck source=model-lib.sh
@@ -221,7 +223,7 @@ landing_push() {
   # ticket lands NOWHERE — better a loud failure than a PR ticket on main.
   mode="$(landing_mode_for "$n")" || return 1
   if [ "$mode" != pr ]; then
-    git push "$remote" "HEAD:refs/heads/main"
+    git_net push "$remote" "HEAD:refs/heads/main"
     return
   fi
   local branch num resp ahead
@@ -238,7 +240,7 @@ landing_push() {
     echo "landing_push: refusing $branch — HEAD has no commits beyond origin/main (empty-shell guard, matou-app#145)" >&2
     return 1
   fi
-  git push "$remote" "HEAD:refs/heads/$branch" || return 1
+  git_net push "$remote" "HEAD:refs/heads/$branch" || return 1
   if num="$(landing_open_pr_for "$n")"; then
     printf '%s\n' "$num"   # refresh: branch pushed, its PR is already open
     return 0
@@ -502,11 +504,21 @@ landing_rebase_in_progress() {
 # in <1s with "Input must be provided … when using --print", so the resolver never
 # ran once on any consumer (its argv error was misclassified as a failed merge and
 # paged). Keep the prompt ahead of every variadic option so nothing can consume it.
+#
+# #395: the prompt used to ask for 'GIT_EDITOR=true git rebase --continue'. The
+# allowlist grants `Bash(git rebase:*)`, and a command that STARTS with an
+# environment assignment does not match that rule — so the resolver merged every
+# conflict correctly, staged it, and was then refused its own last command with
+# nobody to approve it. The rebase stayed mid-flight, the verdict read `failed`,
+# and every conflict parked and paged (six kept #383 logs on one host said so in
+# the resolver's own words). So the editor is silenced in the resolver's
+# ENVIRONMENT instead, and the prompt asks only for command shapes the allowlist
+# matches as written. The allowlist does not widen.
 landing_resolve_rebase_with_claude() {
   local log="${1:-/dev/null}"
   command -v claude >/dev/null 2>&1 || return 1
-  local prompt="This git checkout is mid-rebase with conflicts. Finish the rebase: resolve every conflicted file preserving BOTH sides' intent — STATUS.md is a compact status surface whose per-change history lives in the per-change journal (one append-only file per ticket; STATUS.md itself carries no dated header or history block to merge), so merge the conflicting per-ticket table and blocker rows to reflect both sides' facts, then compact prose so the file stays under its byte budget (the repo's offline docs-budget test enforces a hard ceiling AND a headroom floor). Then 'git add' the resolved files and 'GIT_EDITOR=true git rebase --continue'; repeat until the rebase completes. NEVER 'git rebase --abort', never force-push, never delete either side's content, and NEVER 'git push' — resolving is all you do; the harness re-tests the result and lands it."
-  timeout 900 claude -p "$prompt" --model "$SWARM_MODEL" \
+  local prompt="This git checkout is mid-rebase with conflicts. Finish the rebase: resolve every conflicted file preserving BOTH sides' intent — STATUS.md is a compact status surface whose per-change history lives in the per-change journal (one append-only file per ticket; STATUS.md itself carries no dated header or history block to merge), so merge the conflicting per-ticket table and blocker rows to reflect both sides' facts, then compact prose so the file stays under its byte budget (the repo's offline docs-budget test enforces a hard ceiling AND a headroom floor). Then 'git add' the resolved files and run 'git rebase --continue'; repeat until the rebase completes. Run every git command BARE and ALONE — exactly 'git add <files>', 'git status', 'git diff', 'git rebase --continue' — with no environment-variable prefix, no 'cd', and no '&&', ';' or pipe: you run headless under a fixed allowlist, so any other command shape is refused with nobody to approve it. The commit editor is already a no-op in your environment, so 'git rebase --continue' never opens one. NEVER 'git rebase --abort', never force-push, never delete either side's content, and NEVER 'git push' — resolving is all you do; the harness re-tests the result and lands it."
+  GIT_EDITOR=true timeout 900 claude -p "$prompt" --model "$SWARM_MODEL" \
     --permission-mode acceptEdits --allowedTools "$LANDING_RESOLVE_ALLOWED_TOOLS" \
     2>&1 | tee "$log" >/dev/null
   ! landing_rebase_in_progress
@@ -615,17 +627,42 @@ landing_rescue_pr_body() {
 # result to a PR for human review — or leave a RED one parked and page. rc 1 on
 # every path (nothing ever lands on main here); SWARM_EXIT_REASON names which.
 landing_land_resolved_conflict() {
-  local repo_slug="$1" body="$2" rescue pr
+  local repo_slug="$1" body="$2" rescue pr push_out
   rescue="sandcastle/rescue-$(date -u +%Y%m%d-%H%M%S)"
-  if ! git push origin "HEAD:refs/heads/$rescue"; then
-    _landing_notify ":rotating_light: **Swarm resolved a rebase conflict but could NOT push the rescue branch** in \`$repo_slug\` — the forge is unreachable, so \`$rescue\` does NOT exist. The resolved commits live ONLY in the runner workdir \`$(pwd)\` at \`$(git rev-parse --short HEAD 2>/dev/null)\`; do NOT let it reset. Nothing was pushed to main."
-    SWARM_EXIT_REASON="rebase-resolved-rescue-unreachable"
+  # #400: park with the hook BYPASSED (`--no-verify`), like the two sibling parks
+  # (landing_park_hook_refusal #346, the #391 park). A rescue branch NEVER auto-lands
+  # — a human re-reviews before it reaches main — and the resolved tree is re-tested
+  # by landing_run_pinned_tests straight after, so a LOCAL pre-push hook refusal
+  # (a red suite on the resolved tree, a flake, a hook fault) must not strand the
+  # resolved work for the next run's reset --hard to destroy and then mislabel it
+  # "forge unreachable". If the park push STILL fails, classify it before alarming
+  # (landing_classify_push_failure): "forge unreachable" + the unreachable reason is
+  # said ONLY for a transport fault; anything else gets an honest message + reason.
+  # The alarm claims \`$rescue\` exists only when its push returned success (#141).
+  if ! push_out="$(git_net push --no-verify origin "HEAD:refs/heads/$rescue" 2>&1)"; then
+    [ -z "$push_out" ] || printf '%s\n' "$push_out" >&2
+    if [ "$(landing_classify_push_failure "$push_out")" = transport ]; then
+      _landing_notify ":rotating_light: **Swarm resolved a rebase conflict but could NOT push the rescue branch** in \`$repo_slug\` — the forge is unreachable, so \`$rescue\` does NOT exist. The resolved commits live ONLY in the runner workdir \`$(pwd)\` at \`$(git rev-parse --short HEAD 2>/dev/null)\`; do NOT let it reset. Nothing was pushed to main."
+      SWARM_EXIT_REASON="rebase-resolved-rescue-unreachable"
+    else
+      _landing_notify ":rotating_light: **Swarm resolved a rebase conflict but the rescue-branch push FAILED** in \`$repo_slug\` — NOT a transport fault (the forge was reachable), so \`$rescue\` does NOT exist. The resolved commits live ONLY in the runner workdir \`$(pwd)\` at \`$(git rev-parse --short HEAD 2>/dev/null)\`; do NOT let it reset. Nothing was pushed to main. The push said:
+\`\`\`
+$(printf '%s\n' "$push_out" | tail -n 40)
+\`\`\`"
+      SWARM_EXIT_REASON="rebase-resolved-rescue-rejected"
+    fi
     return 1
   fi
   if landing_run_pinned_tests; then
     if pr="$(forgejo_create_pr "Rebase-conflict rescue — $repo_slug (#207)" "$rescue" main "$body" 2>/dev/null)" \
          && [ -n "$(jq -r '.number // empty' <<<"$pr" 2>/dev/null)" ]; then
       _landing_notify ":twisted_rightwards_arrows: **Swarm rebase conflict resolved → PR** in \`$repo_slug\` — a Claude-resolved rebase re-tested GREEN and was opened as a PR from \`$rescue\` for human review. It was NOT pushed to main."
+      # #399: surface the rescue PR to the #283 reconcile, which runs later in
+      # THIS process. The reconcile reopens the stranded close but, for this
+      # reason only, relabels it ready-for-human (not a swarm/session lane) and
+      # links the PR here so the two owners of the same work collapse to one.
+      LANDING_RESCUE_PR_NUMBER="$(jq -r '.number // empty' <<<"$pr" 2>/dev/null)"
+      LANDING_RESCUE_BRANCH="$rescue"
       SWARM_EXIT_REASON="rebase-resolved-to-pr"
       return 1
     fi
@@ -680,7 +717,7 @@ landing_park_hook_refusal() {
   local repo_slug="$1" hook_out rescue
   hook_out="$(printf '%s\n' "$2" | tail -n 40)"
   rescue="sandcastle/rescue-$(date -u +%Y%m%d-%H%M%S)"
-  if git push --no-verify origin "HEAD:refs/heads/$rescue"; then
+  if git_net push --no-verify origin "HEAD:refs/heads/$rescue"; then
     _landing_notify ":rotating_light: **Swarm push to \`main\` was refused by a LOCAL pre-push hook** in \`$repo_slug\` — NOT a transport fault (the forge was reachable) and NOT a stale \`main\`. The commits are parked on \`$rescue\` with the hook bypassed (\`--no-verify\`; a rescue branch never auto-lands — a human re-reviews before it reaches \`main\`). Fix the hook, then cherry-pick from \`$rescue\` onto main (the issues will NOT retry). The pre-push hook said:
 \`\`\`
 $hook_out
@@ -734,7 +771,10 @@ landing_push_main_with_rescue() {
   # rebase ladder below rewrites the SHAs, so it leaves the flag cleared and the
   # success-path reconcile skips it (never false-reopening rebased-landed work).
   LANDING_PROMOTE_CLEAN=""
-  push_out="$(git push origin HEAD:main 2>&1)"; push_rc=$?
+  # #393: and the SHA a REBASED round meant to push — landing_stage checks it
+  # reached main (a push whose checkout was reset under it sends nothing, rc 0).
+  LANDING_PUSHED_SHA=""
+  push_out="$(git_net push origin HEAD:main 2>&1)"; push_rc=$?
   if [ "$push_rc" = 0 ]; then LANDING_PROMOTE_CLEAN=1; return 0; fi
   # #346: a LOCAL pre-push hook refusal is neither a transport fault nor a stale
   # main — the SAME hook refuses the rebase-retry and the rescue push, so the old
@@ -745,12 +785,32 @@ landing_push_main_with_rescue() {
     landing_park_hook_refusal "$repo_slug" "$push_out"
     return 1
   fi
-  git fetch origin main
-  if git rebase origin/main; then
+  # #391: a rejected push is a LOST RACE, and on a pool it is the common case —
+  # another host advanced main while this host's pre-push gate ran (minutes,
+  # where the consumer's gate is its whole suite). One rebase-and-push was not
+  # enough: the retry lost the same race and parked work that would have landed
+  # on the next try. So fetch + rebase + push up to LANDING_PUSH_RETRIES rounds.
+  # Each round is still a CLEAN rebase pushed through the gate (#207 governs the
+  # CONFLICT path only, below); a hook refusal parks at once (#346), and a
+  # transport fault stops the loop — retrying an unreachable forge lands nothing.
+  local tries="${LANDING_PUSH_RETRIES:-5}" round=0 conflict=""
+  case "$tries" in ''|*[!0-9]*) tries=5 ;; esac
+  while [ "$round" -lt "$tries" ]; do
+    round=$((round + 1))
+    git_net fetch origin main
+    if ! git rebase origin/main; then conflict=1; break; fi
     # CLEAN rebase — the text merge needed no judgement, so no LLM touched the
-    # tree. Safe to push, as before (#207 governs the CONFLICT path only).
-    git push origin HEAD:main && pushed=1
-  else
+    # tree. Safe to push, as before.
+    LANDING_PUSHED_SHA="$(git rev-parse HEAD 2>/dev/null)" || LANDING_PUSHED_SHA=""
+    push_out="$(git_net push origin HEAD:main 2>&1)"; push_rc=$?
+    [ -z "$push_out" ] || printf '%s\n' "$push_out" >&2
+    if [ "$push_rc" = 0 ]; then pushed=1; break; fi
+    case "$(landing_classify_push_failure "$push_out")" in
+      hook) landing_park_hook_refusal "$repo_slug" "$push_out"; return 1 ;;
+      transport) break ;;
+    esac
+  done
+  if [ -n "$conflict" ]; then
     # Rebase CONFLICT (#207). A conflict-resolved HEAD must NEVER go straight to
     # main: capture the PR body from the LIVE conflict state, resolve under a
     # bounded allowlist (classified like every other claude caller), then route
@@ -802,7 +862,12 @@ landing_push_main_with_rescue() {
     return 1
   fi
   rescue="sandcastle/rescue-$(date -u +%Y%m%d-%H%M%S)"
-  if git push origin "HEAD:refs/heads/$rescue"; then
+  # #391: the park is UNGATED (`--no-verify`), as landing_park_hook_refusal's is
+  # (#346). A rescue branch never auto-lands — a human re-reviews before it reaches
+  # main — so running the consumer's pre-push gate on it only delays the park by
+  # the gate's whole runtime, and a gate that goes red there strands the commits
+  # in the workdir under a false "forge unreachable" alarm.
+  if git_net push --no-verify origin "HEAD:refs/heads/$rescue"; then
     _landing_notify ":rotating_light: **Swarm push failed after issues were closed** in \`$repo_slug\` — commits parked on \`$rescue\`. Cherry-pick them onto main or the work is lost (the issues will NOT retry)."
     SWARM_EXIT_REASON="push-parked-on-rescue"
   else
@@ -828,7 +893,7 @@ landing_pp_breach_guard() {
   local repo_slug="$1" rescue
   [ "${VERIFY_PP_VIOLATION:-}" = 1 ] || return 0
   rescue="sandcastle/rescue-$(date -u +%Y%m%d-%H%M%S)"
-  git push origin "HEAD:refs/heads/$rescue" 2>/dev/null || true
+  git_net push origin "HEAD:refs/heads/$rescue" 2>/dev/null || true
   _landing_notify ":rotating_light: **Swarm did NOT land \`main\`** in \`$repo_slug\` — a protected-path breach was flagged this run (#193/#445), so the land seam refused to push \`main\`. HEAD is parked on \`$rescue\` for a human to triage; the machinery edit was already rolled back by verify."
   SWARM_EXIT_REASON="protected-path-violation"
   return 1
@@ -867,6 +932,12 @@ landing_drop_run_claims() {
 # rather than looped straight back at the swarm that keeps tripping. Overridable
 # for a repo whose reopen queue differs.
 LANDING_REOPEN_LABEL="${LANDING_REOPEN_LABEL:-ready-for-session}"
+
+# #399: the rescue PR a resolved-conflict land (rebase-resolved-to-pr) opened,
+# surfaced by landing_land_resolved_conflict for the #283 reconcile below. A run
+# with no resolved-conflict land leaves these empty — a clean no-op there.
+LANDING_RESCUE_PR_NUMBER="${LANDING_RESCUE_PR_NUMBER:-}"
+LANDING_RESCUE_BRANCH="${LANDING_RESCUE_BRANCH:-}"
 
 # landing_reopen_stranded_closes <attempts-file> <repo-slug> [main-ref] — the
 # false-green reconcile (#283). A push-mode close-report (close-report.sh) runs
@@ -943,13 +1014,39 @@ landing_reopen_stranded_closes() {
     # re-arms the reopened ticket immediately.
     pid="$(forgejo_label_id "$labels_json" "$LANDING_PENDING_LABEL")"
     [ -n "$pid" ] && forgejo_remove_label "$issue" "$pid" >/dev/null 2>&1 || true
-    lid="$(forgejo_label_id "$labels_json" "$LANDING_REOPEN_LABEL")"
+    # #399: a resolved-conflict land that opened a rescue PR
+    # (rebase-resolved-to-pr) has TWO owners for the same work — the PR and this
+    # reopened ticket. The ticket must still reopen (leaving it closed would
+    # re-create the false-green closed state #283 exists to prevent, and an
+    # abandoned PR would then lose the work silently), but it must NOT re-enter a
+    # lane a worker (ready-for-agent) or session (LANDING_REOPEN_LABEL,
+    # ready-for-session) drains — a session would rebuild and land the same work
+    # on main before anyone reads the PR, leaving the PR a conflicting duplicate.
+    # Reopen to ready-for-human (neither lane claims it) and link the PR so a
+    # human reviews/merges it to land; if the PR is closed unmerged a human
+    # re-queues the ticket. Every OTHER stranded-close reason keeps the default.
+    local reopen_label="$LANDING_REOPEN_LABEL" pr_ref=""
+    if [ "${SWARM_EXIT_REASON:-}" = "rebase-resolved-to-pr" ]; then
+      reopen_label="ready-for-human"
+      if [ -n "${LANDING_RESCUE_PR_NUMBER:-}" ]; then
+        pr_ref="rescue PR #${LANDING_RESCUE_PR_NUMBER}"
+      elif [ -n "${LANDING_RESCUE_BRANCH:-}" ]; then
+        pr_ref="rescue branch \`${LANDING_RESCUE_BRANCH}\`"
+      else
+        pr_ref="the rescue PR for this run (see this run's alarm)"
+      fi
+    fi
+    lid="$(forgejo_label_id "$labels_json" "$reopen_label")"
     if [ -n "$lid" ]; then
       forgejo_add_labels "$issue" "$lid" >/dev/null 2>&1 || true
     else
-      echo "landing: warning: label '$LANDING_REOPEN_LABEL' not on the tracker — reopened #$issue but could not re-queue it" >&2
+      echo "landing: warning: label '$reopen_label' not on the tracker — reopened #$issue but could not re-queue it" >&2
     fi
-    forgejo_comment "$issue" ":rotating_light: **Reopened — a push-mode close did NOT land on \`main\` (#283).** close-report closed this issue against the pushed worker branch, but the host's post-run verify rolled the land back (\`${SWARM_EXIT_REASON:-the land did not advance main}\`), so \`$main_ref\` never carried the commits (\`$commits_csv\`). The gates-passed comment above is therefore NOT true of \`main\`. Reopening and relabelling \`$LANDING_REOPEN_LABEL\` so the work is redone where it can land; the commits are parked on a rescue branch for triage (see this run's alarm)." 2>/dev/null || true
+    if [ -n "$pr_ref" ]; then
+      forgejo_comment "$issue" ":rotating_light: **Reopened — a rebase conflict was resolved to a rescue PR, NOT to \`main\` (#283/#399).** close-report closed this issue against the pushed worker branch, but the host resolved a \`main\` rebase conflict and routed the re-tested work to ${pr_ref} rather than pushing it to \`main\` (\`${SWARM_EXIT_REASON}\`), so \`$main_ref\` never carried the commits (\`$commits_csv\`). To avoid a session rebuilding and landing the same work before the PR is read, this ticket is reopened as \`ready-for-human\` — NOT a swarm or session lane. **A human reviews and merges ${pr_ref} to land the work; if it is closed unmerged, re-queue this ticket for the pipeline.**" 2>/dev/null || true
+    else
+      forgejo_comment "$issue" ":rotating_light: **Reopened — a push-mode close did NOT land on \`main\` (#283).** close-report closed this issue against the pushed worker branch, but the host's post-run verify rolled the land back (\`${SWARM_EXIT_REASON:-the land did not advance main}\`), so \`$main_ref\` never carried the commits (\`$commits_csv\`). The gates-passed comment above is therefore NOT true of \`main\`. Reopening and relabelling \`$reopen_label\` so the work is redone where it can land; the commits are parked on a rescue branch for triage (see this run's alarm)." 2>/dev/null || true
+    fi
     printf '%s reopened\n' "$issue"
   done < "$attempts"
   return 0
@@ -1092,7 +1189,7 @@ landing_promote_landed() {
 # when push mode could not land (parked, or could not even park).
 landing_stage() {
   local repo_slug="$1" ready="$2" start_sha="$3" nums
-  LANDING_OPENED_PRS=""; LANDING_MERGED_PRS=""; LANDING_PROMOTE_CLEAN=""   # #2119
+  LANDING_OPENED_PRS=""; LANDING_MERGED_PRS=""; LANDING_PROMOTE_CLEAN=""; LANDING_PUSHED_SHA=""   # #2119, #393
   # idss ADR 0267 — a push-default repo whose run was fixed to ONE landing-pr
   # ticket (preflight_landing_gate). HEAD carries that ticket's commits, so this
   # run NEVER pushes main: refresh the ticket's branch + PR (the worker's
@@ -1111,7 +1208,7 @@ landing_stage() {
         # Commits exist and no PR could be opened (the tracker was unreadable, or
         # the branch push was refused). Never strand them, never push them to main.
         local rescue; rescue="sandcastle/rescue-$(date -u +%Y%m%d-%H%M%S)"
-        if git push origin "HEAD:refs/heads/$rescue"; then
+        if git_net push origin "HEAD:refs/heads/$rescue"; then
           _landing_notify ":rotating_light: **A landing-pr ticket's work could not be opened as a PR** in \`$repo_slug\` (#$prn) — commits parked on \`$rescue\`. Open the PR from there; do NOT push them to main."
         else
           _landing_notify ":rotating_light: **A landing-pr ticket's work could not be opened as a PR AND the rescue branch could not be pushed** in \`$repo_slug\` (#$prn) — the commits live ONLY in the runner workdir \`$(pwd)\`; do NOT let it reset."
@@ -1170,6 +1267,17 @@ landing_stage() {
   local own; own="$(git rev-list --count "$start_sha"..HEAD 2>/dev/null)" || own=""
   if [ "$own" = 0 ]; then
     echo "landing: push run has no commits of its own beyond its base ($start_sha) — nothing to land; not pushing main (#347)" >&2
+    # #391: "nothing to land" is not "nothing was closed". A shared checkout reset
+    # to origin/main between adoption and this seam (a consumer whose swarm.yml
+    # predates #347's whole-run workdir lock) leaves HEAD at the run's base while
+    # a sandbox close-report has ALREADY closed the ticket against the worker
+    # branch. This exit used to return before any reconcile, so that close stayed
+    # `closed, success` with its commit on no branch but the worker's. Run the
+    # same #283 reconcile the other exits run; by-SHA reachability is safe here
+    # (nothing was rebased), and it is a no-op when the worker closed nothing.
+    git_net fetch origin main >/dev/null 2>&1 || true
+    SWARM_EXIT_REASON="none of this run's commits were left on HEAD at the land (the checkout was reset before it)" \
+      landing_reopen_stranded_closes "${EXECUTE_ATTEMPTS_FILE:-}" "$repo_slug" origin/main || true
     return 0
   fi
   # The guard (idss ADR 0267): a push run should never hold a landing-pr ticket's
@@ -1179,13 +1287,13 @@ landing_stage() {
   cited="$(landing_pr_tickets_cited "$start_sha" | tr '\n' ' ')"
   cited_disp="$(printf '%s' "$cited" | sed -E 's/ +$//; s/ /, #/g')"
   if [ -n "$cited_disp" ]; then
-    git fetch origin main >/dev/null 2>&1 || true
+    git_net fetch origin main >/dev/null 2>&1 || true
     if git merge-base --is-ancestor HEAD origin/main 2>/dev/null; then
       _landing_notify ":rotating_light: **A landing-pr ticket's commit is ALREADY on main** in \`$repo_slug\` — this push run's commits cite #$cited_disp and a worker pushed them. Review on main; revert if it should not stand."
       return 0
     fi
     local rescue; rescue="sandcastle/rescue-$(date -u +%Y%m%d-%H%M%S)"
-    git push origin "HEAD:refs/heads/$rescue" || true
+    git_net push origin "HEAD:refs/heads/$rescue" || true
     _landing_notify ":rotating_light: **Swarm did NOT push main** in \`$repo_slug\` — this run's commits cite #$cited_disp, which carries \`landing-pr\` and lands only by PR. HEAD is parked on \`$rescue\`: open the PR from there, and cherry-pick any other ticket's commits onto main."
     SWARM_EXIT_REASON="pr-ticket-in-push-run"
     return 1
@@ -1205,9 +1313,25 @@ landing_stage() {
   # reads as reachable (fewer false reopens). Never red the run on this — a clean
   # land already succeeded; `|| true` keeps the summary path intact.
   if [ -n "${LANDING_PROMOTE_CLEAN:-}" ]; then
-    git fetch origin main >/dev/null 2>&1 || true
+    git_net fetch origin main >/dev/null 2>&1 || true
     SWARM_EXIT_REASON="the promote did not advance main (a no-op push to main)" \
       landing_reopen_stranded_closes "${EXECUTE_ATTEMPTS_FILE:-}" "$repo_slug" origin/main || true
+  elif [ -n "${LANDING_PUSHED_SHA:-}" ]; then
+    # #393: the REBASED land was never checked at all — the by-SHA reconcile above
+    # cannot judge it (the rebase rewrote the worker SHAs). But the ladder knows
+    # the SHA it meant to push. `git push origin HEAD:main` resolves HEAD when the
+    # pre-push gate RETURNS, minutes later where the gate is the consumer's suite:
+    # a peer's `reset --hard origin/main` in this shared checkout in that window
+    # makes it push nothing and exit 0. The run read "completed" and the ticket
+    # stayed closed with its commit on the worker branch only (#137, 2026-11-28).
+    # So: if that SHA is not on origin/main now, nothing of this run landed —
+    # reopen its closes. When it IS on main (every ordinary rebased land) this is
+    # one fetch and one ancestry test, and the reconcile is never entered.
+    git_net fetch origin main >/dev/null 2>&1 || true
+    if ! git merge-base --is-ancestor "$LANDING_PUSHED_SHA" origin/main 2>/dev/null; then
+      SWARM_EXIT_REASON="the rebased promote did not advance main (the checkout moved under the push)" \
+        landing_reopen_stranded_closes "${EXECUTE_ATTEMPTS_FILE:-}" "$repo_slug" origin/main || true
+    fi
   fi
   return 0
 }

@@ -305,19 +305,31 @@ _execute_auth_halt() {
 # notice and exit green — nothing was started, nothing is lost, the limit
 # self-heals. The marker is GLOBAL by design (#238): one subscription window is
 # shared across every repo.
+#
+# The notice NAMES the host and the account(s) by fingerprint (#402). With a
+# standby configured, reaching the park means the active account was limited, we
+# failed over, and the standby was ALSO limited within this run's retry — so the
+# host has NO usable account and the standby gave no cover: that is the LOUDER
+# escalation (a :rotating_light: alarm, not the quiet single-account hourglass),
+# and it surfaces the two tokens as a likely-shared limit (claude_limit_both_note).
+# A pool-wide outage is every host posting its own such alarm, deduped ONCE per
+# episode here by claude_limit_parked and re-armed when the window resets.
 _execute_limit_park() {
-  local log="$1" run_db_id="$2" repo_slug="$3" hint headline
+  local log="$1" run_db_id="$2" repo_slug="$3" hint headline icon host
   hint="$(claude_limit_reset_hint "$log")"
+  host="${SWARM_HOST:-$(hostname 2>/dev/null || echo unknown)}"
   if claude_standby_available; then
-    headline="**Swarm paused — BOTH Claude accounts limited** in \`$repo_slug\` (${hint:-reset time unknown})"
+    icon=":rotating_light:"
+    headline="**Swarm paused — NO usable Claude account on \`$host\`** in \`$repo_slug\` ($(claude_limit_both_note); ${hint:-reset time unknown})"
   else
-    headline="**Swarm paused — Claude usage limit** in \`$repo_slug\` (account $(claude_active_account); ${hint:-reset time unknown})"
+    icon=":hourglass_flowing_sand:"
+    headline="**Swarm paused — Claude usage limit on \`$host\`** in \`$repo_slug\` (account $(claude_active_account) \`$(claude_active_fp)\`; ${hint:-reset time unknown})"
   fi
   if ! claude_limit_parked; then
     # claude_limit_park stamps the account into the marker and records the paired
     # park edge to swarm.db (#100) — one entry per outage, not one per re-hit.
     claude_limit_park "$run_db_id" "${hint:-reset time unknown}"
-    _execute_notify ":hourglass_flowing_sand: $headline. Queued runs will drain quietly until it resets; no work was started or lost."
+    _execute_notify "$icon $headline. Queued runs will drain quietly until it resets; no work was started or lost."
   fi
   rm -f "$log"
   echo "run-swarm: Claude usage limit — pausing quietly"

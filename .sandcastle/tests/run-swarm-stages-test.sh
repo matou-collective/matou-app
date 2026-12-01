@@ -279,8 +279,10 @@ pass=$((pass+1))
 # Moved 202 -> 203 for #359: one delegated `landing_promote_landed` call on the
 # land-success path — the clear + re-arm logic lives in landing-lib.sh, the thin
 # wiring here mirrors the existing landing_reopen_stranded_closes calls.
+# Moved 203 -> 205 for #393: one sourced lib + one delegated `git_net_guard`
+# call — the stall-timeout logic lives in git-net-lib.sh, not inline.
 lines="$(grep -cvE '^[[:space:]]*(#|$)' "$rs")"
-[ "$lines" -lt 203 ] || fail "run-swarm.sh has regrown to $lines code lines — a stage has moved back inline"
+[ "$lines" -lt 205 ] || fail "run-swarm.sh has regrown to $lines code lines — a stage has moved back inline"
 pass=$((pass+1))
 
 # the EXIT trap still finalises every trace (verdict, runlog, swarm.db, the #435

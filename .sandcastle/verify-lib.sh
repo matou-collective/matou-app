@@ -17,8 +17,9 @@
 # lifecycle and the two rulings built on those primitives.
 #
 # Callers must have sourced runlog-lib.sh, fence-lib.sh, protected-paths-lib.sh,
-# verdict-lib.sh and swarm-db-lib.sh. Offline-tested by tests/verify-lib-test.sh
-# with a shimmed docker/git/notify.
+# verdict-lib.sh, swarm-db-lib.sh and git-net-lib.sh (for git_net, #401 — the
+# host-side `git fetch origin main` here once hung 38+ min holding a heavy slot).
+# Offline-tested by tests/verify-lib-test.sh with a shimmed docker/git/notify.
 
 if [ -z "${__SWARM_VERIFY_LIB:-}" ]; then
 __SWARM_VERIFY_LIB=1
@@ -331,7 +332,7 @@ verify_protected_paths() {
   # as an upstream advance, not the worker's machinery edit. Best-effort refresh;
   # the lookups degrade to the pure byte compare if git/origin-main is absent.
   VERIFY_PP_WORKSPACE="$workspace"
-  git -C "$workspace" fetch -q origin main 2>/dev/null || true
+  git_net -C "$workspace" fetch -q origin main 2>/dev/null || true   # #401: a hung fetch used to hold this slot 38+ min; git_net bounds it
   PP_CANONICAL_CMD=_verify_pp_canonical
   PP_BEFORE_DIRTY_FILE="${VERIFY_PP_BEFORE_DIRTY:-}"
   banner="$(mktemp)"
@@ -348,7 +349,7 @@ verify_protected_paths() {
     "worker changed protected machinery — rolled back, run failed" \
     "$(printf '%s' "$paths" | tr '\n' ' ')" 2>/dev/null || true
   rescue="sandcastle/rescue-$(date -u +%Y%m%d-%H%M%S)"
-  git push origin "HEAD:refs/heads/$rescue" 2>/dev/null || true
+  git_net push origin "HEAD:refs/heads/$rescue" 2>/dev/null || true   # #401: bounded by the wall-clock ceiling too
   _verify_notify ":rotating_light: **Swarm run RED — protected-path violation** in \`$repo_slug\` (#445). A worker changed machinery that judges its work; it was rolled back and NOT pushed to main. Paths:
 $(printf '%s' "$paths" | sed 's/^/- `/; s/$/`/')
 The worker must instead file a \`ready-for-session\` issue for any machinery change (escape path — ADR 0174). Commits parked on \`$rescue\` for a human to triage."

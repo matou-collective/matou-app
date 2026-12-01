@@ -605,7 +605,7 @@ run_agent() { # <sig> <workflow> <errline> — 0 iff diagnosis.md was produced
   [ -n "$HEAL_CLONE" ] && rm -rf "$HEAL_CLONE" 2>/dev/null
   HEAL_CLONE="$(mktemp -d "/tmp/matou-heal-clone-$REPO_TAG.XXXXXX")"
   local clone_pre=""
-  if git clone -q "$WORKDIR" "$HEAL_CLONE" >>"$EVIDENCE/clone.log" 2>&1; then
+  if git_net clone -q "$WORKDIR" "$HEAL_CLONE" >>"$EVIDENCE/clone.log" 2>&1; then
     clone_pre="$(git -C "$HEAL_CLONE" rev-parse HEAD 2>/dev/null || true)"
   else
     echo "heal: $WORKDIR not clonable — agent runs in a bare throwaway dir, no push path" >> "$EVIDENCE/clone.log"

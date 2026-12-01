@@ -5,6 +5,7 @@
 # Source: https://git.matou.nz/Matou/dev-factory.git
 align-worktree.sh
 ask-human.sh
+attempts-sink.mts
 body-marker.jq
 body-marker-lib.sh
 branch-strategy.mts
@@ -25,6 +26,7 @@ fleet-dispatch.sh
 fleet-landing-detect-lib.sh
 fleet-queue-lib.sh
 fleet-queue.sh
+fleet-session-lib.sh
 fleet-slot-report-lib.sh
 forgejo-lib.sh
 gate-lib.sh
@@ -34,6 +36,7 @@ git-fence
 git-hooks/commit-msg
 git-hooks/prepare-commit-msg
 git-hooks/pre-push
+git-net-lib.sh
 git-setup.sh
 heal-lib.sh
 heal.sh
@@ -75,6 +78,7 @@ schedule-backstop.sh
 schedule-lib.sh
 scheduler-canary.sh
 session-host-lib.sh
+session-offer-wait.sh
 session-runner.sh
 swarm.config
 swarm-db-lib.sh
@@ -84,6 +88,7 @@ swarm-yield-lib.sh
 swarm-yield-signal.sh
 sweep-lib.sh
 tests/actions-endpoint-test.sh
+tests/attempts-sink-test.sh
 tests/body-marker-lib-test.sh
 tests/box-vocabulary-test.sh
 tests/branch-strategy-test.sh
@@ -122,6 +127,7 @@ tests/fleet-dispatch-test.sh
 tests/fleet-landing-detect-lib-test.sh
 tests/fleet-queue-lib-test.sh
 tests/fleet-queue-test.sh
+tests/fleet-session-lib-test.sh
 tests/fleet-slot-report-contract-test.sh
 tests/fleet-slot-report-lib-test.sh
 tests/fleet-tui-test.sh
@@ -129,6 +135,7 @@ tests/floor-server-test.sh
 tests/forgejo-lib-test.sh
 tests/gate-lib-test.sh
 tests/git-cred-lib-test.sh
+tests/git-net-lib-test.sh
 tests/git-setup-test.sh
 tests/gotchas-index-merge-test.sh
 tests/guide-labels-test.sh
@@ -179,8 +186,10 @@ tests/schedule-lib-test.sh
 tests/scheduler-canary-test.sh
 tests/self-rearm-test.sh
 tests/session-host-lib-test.sh
+tests/session-offer-wait-test.sh
 tests/session-runner-test.sh
 tests/swarm-db-test.sh
+tests/swarm-dispatch-lock-wait-test.sh
 tests/swarm-identity-test.sh
 tests/swarm-lock-yield-test.sh
 tests/swarm-yield-signal-test.sh

@@ -34,6 +34,10 @@ export FACTORY_REPO="$factory_src"
 # "here" against $sc instead of the real .sandcastle/.
 sc="$tmp/sandcastle"; mkdir -p "$sc"
 cp "$script" "$sc/check-harness-drift.sh"
+# #403: the script sources git-net-lib.sh (for git_net) relative to its own dir,
+# so the throwaway sandcastle must carry it too — as a real consumer's
+# .sandcastle/ does (both are vendored side by side).
+cp "$here/../git-net-lib.sh" "$sc/git-net-lib.sh"
 cp "$factory_src/one.sh" "$sc/"
 printf 'echo two\n' >"$sc/two.sh"   # rev_a's content
 printf '%s\n' "$rev_a" >"$sc/FACTORY_REF"
@@ -54,6 +58,24 @@ printf '%s\n' "$rev_a" >"$sc/FACTORY_REF"
 run "$tmp/out" "$tmp/err"
 [ "$rc" -eq 0 ] || fail "in-sync copies should exit 0: $(cat "$tmp/err")"
 grep -q "^check-harness-drift: OK" "$tmp/out" || fail "in-sync copies should print OK: $(cat "$tmp/out")"
+pass=$((pass+1))
+
+# T2c (#403): the factory fetch — this gate's one live network call — is BOUNDED,
+# running through git_net (`timeout … git …`). A scoped `timeout` logger captures
+# the wrapper; a bare `git fetch` would never reach it.
+netbin403="$tmp/netbin403"; mkdir -p "$netbin403"
+cat >"$netbin403/timeout" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${TIMEOUT_LOG:-/dev/null}"
+while [ $# -gt 0 ]; do case "$1" in -*) shift ;; *) break ;; esac; done
+shift
+exec "$@"
+SH
+chmod +x "$netbin403/timeout"
+: >"$tmp/t403.log"
+( cd "$sc" && PATH="$netbin403:$PATH" TIMEOUT_LOG="$tmp/t403.log" bash ./check-harness-drift.sh ) >/dev/null 2>&1 || true
+grep -q "git .*fetch -q --depth 1 origin" "$tmp/t403.log" \
+  || fail "T2c: the factory fetch must go through git_net (#403): $(cat "$tmp/t403.log")"
 pass=$((pass+1))
 
 # T2b: leaked GIT_DIR (#129 / matou-app#232,#233). Reached from git-hooks/pre-push

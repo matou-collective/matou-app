@@ -391,6 +391,67 @@ printf '%s' "$payloadnosink" | bash "$script" RUNNOSINK
   || fail "the stdout-fallback iteration's spend must still attribute to issue 903"
 pass=$((pass+1))
 
+# --- #397: consecutive review-skip counter + alarm --------------------------
+#     close-report.sh emits one `SANDCASTLE_REVIEW issue=<N> status=<ran|skipped>`
+#     marker per close; this host-side script counts CONSECUTIVE skips per host
+#     and raises the same :rotating_light: alarm a red run does once the run of
+#     skips crosses the threshold. A review that RAN resets the counter.
+skip_dir="$tmp/review-skip-state"
+skip_notify="$tmp/review-notify.sh"
+cat > "$skip_notify" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$1" >> "$REVIEW_NOTIFY_LOG"
+SH
+chmod +x "$skip_notify"
+export REVIEW_SKIP_STATE_DIR="$skip_dir"
+export RECORD_REVIEW_NOTIFY="$skip_notify"
+export REVIEW_SKIP_ALARM_THRESHOLD=3
+rev_payload() { # rev_payload <run> <sink-line>  -> runs the script with that marker
+  printf '{"attemptsSink": "%s", "stdout": "", "iterations": []}' "$2" | bash "$script" "$1"
+}
+
+export REVIEW_NOTIFY_LOG="$tmp/notify1.log"; : > "$REVIEW_NOTIFY_LOG"
+rev_payload RSKIP1 "SANDCASTLE_REVIEW issue=701 status=skipped"
+[ "$(cat "$skip_dir/matou-swarm-review-skip-count")" = 1 ] \
+  || fail "the first skip must bump the per-host counter to 1"
+[ ! -s "$REVIEW_NOTIFY_LOG" ] || fail "one skip (below threshold) must NOT alarm"
+rev_payload RSKIP2 "SANDCASTLE_REVIEW issue=702 status=skipped"
+[ "$(cat "$skip_dir/matou-swarm-review-skip-count")" = 2 ] \
+  || fail "the second consecutive skip must bump the counter to 2"
+[ ! -s "$REVIEW_NOTIFY_LOG" ] || fail "two skips (below threshold) must NOT alarm"
+rev_payload RSKIP3 "SANDCASTLE_REVIEW issue=703 status=skipped"
+[ "$(cat "$skip_dir/matou-swarm-review-skip-count")" = 3 ] \
+  || fail "the third consecutive skip must bump the counter to 3"
+grep -qi 'rotating_light' "$REVIEW_NOTIFY_LOG" \
+  || fail "the threshold (3) consecutive skips must raise the alarm (#397)"
+grep -qi 'SKIPPED 3 closes in a row' "$REVIEW_NOTIFY_LOG" \
+  || fail "the alarm must name the consecutive-skip count (#397)"
+pass=$((pass+1))
+
+# --- a review that RAN resets the counter ------------------------------------
+rev_payload RSKIP4 "SANDCASTLE_REVIEW issue=704 status=ran"
+[ ! -f "$skip_dir/matou-swarm-review-skip-count" ] \
+  || fail "a review that RAN must reset (remove) the skip counter (#397)"
+# and a fresh skip starts counting from 1 again
+export REVIEW_NOTIFY_LOG="$tmp/notify2.log"; : > "$REVIEW_NOTIFY_LOG"
+rev_payload RSKIP5 "SANDCASTLE_REVIEW issue=705 status=skipped"
+[ "$(cat "$skip_dir/matou-swarm-review-skip-count")" = 1 ] \
+  || fail "after a reset, the next skip must restart the counter at 1 (#397)"
+[ ! -s "$REVIEW_NOTIFY_LOG" ] || fail "a single post-reset skip must NOT alarm"
+pass=$((pass+1))
+
+# --- multiple markers in one run apply in order (ran resets mid-run) ---------
+rm -f "$skip_dir/matou-swarm-review-skip-count"
+export REVIEW_NOTIFY_LOG="$tmp/notify3.log"; : > "$REVIEW_NOTIFY_LOG"
+multi='{"attemptsSink": "SANDCASTLE_REVIEW issue=801 status=skipped\nSANDCASTLE_REVIEW issue=802 status=ran\nSANDCASTLE_REVIEW issue=803 status=skipped", "stdout": "", "iterations": []}'
+printf '%s' "$multi" | bash "$script" RMULTI
+[ "$(cat "$skip_dir/matou-swarm-review-skip-count")" = 1 ] \
+  || fail "a ran marker mid-run must reset before the trailing skip (final count 1) (#397)"
+[ ! -s "$REVIEW_NOTIFY_LOG" ] || fail "skip,ran,skip in one run must NOT reach the threshold (#397)"
+pass=$((pass+1))
+
+unset REVIEW_SKIP_STATE_DIR RECORD_REVIEW_NOTIFY REVIEW_SKIP_ALARM_THRESHOLD REVIEW_NOTIFY_LOG
+
 # --- malformed stdin: never crashes, records nothing, exits 0 ----------------
 printf 'not json {' | bash "$script" RUN4 || fail "malformed stdin must still exit 0"
 [ "$(count "attempts WHERE run_id='RUN4'")" = 0 ] || fail "malformed stdin must record nothing"

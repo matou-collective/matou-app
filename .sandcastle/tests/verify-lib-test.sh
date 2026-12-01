@@ -32,6 +32,7 @@ export VERIFY_PP_TMPROOT="$tmp/pp-snapshots"
 . "$sc/fence-lib.sh"
 . "$sc/protected-paths-lib.sh"
 . "$sc/verdict-lib.sh"
+. "$sc/git-net-lib.sh"   # #401: verify's host-side git fetch/push run through git_net's wall-clock ceiling
 . "$sc/verify-lib.sh"
 
 export VERIFY_NOTIFY="$tmp/bin/notify.sh"
@@ -44,6 +45,18 @@ export NOTIFY_LOG="$tmp/notify.log"
 swarmdb_wedge() { printf 'wedge %s %s\n' "$1" "$2" >> "$tmp/db.log"; }
 swarmdb_event() { printf 'event %s %s\n' "$3" "$4" >> "$tmp/db.log"; }
 swarmdb()       { printf 'swarmdb %s\n' "$*" >> "$tmp/db.log"; }
+
+# ── 0. the host-side network calls run through git_net's wall-clock ceiling (#401)
+# A bare `git fetch origin main` here once hung 38+ min holding a heavy slot: the
+# stall config git_net_guard sets cannot see a call wedged before any transfer.
+grep -qE 'git_net +-C "\$workspace" +fetch' "$sc/verify-lib.sh" \
+  || fail "verify's origin refresh must run through git_net, not bare git (#401)"
+grep -qE 'git_net +push origin "HEAD:refs/heads/\$rescue"' "$sc/verify-lib.sh" \
+  || fail "verify's rescue park must run through git_net, not bare git (#401)"
+# the entry point must source git-net-lib.sh BEFORE verify-lib.sh so git_net is defined
+awk '/git-net-lib\.sh/{n=NR} /verify-lib\.sh/{v=NR} END{exit !(n && v && n<v)}' "$sc/run-swarm.sh" \
+  || fail "run-swarm.sh must source git-net-lib.sh before verify-lib.sh (#401)"
+pass=$((pass+1))
 
 # ── 1. counting worker births ─────────────────────────────────────────────
 # Sandcastle starts each iteration's worker as `docker run -d --name

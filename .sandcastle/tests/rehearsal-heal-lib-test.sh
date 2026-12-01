@@ -16,6 +16,23 @@ pass=0
 tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
 export REHEARSAL_STATE="$tmp/state"; mkdir -p "$REHEARSAL_STATE"
 
+# #403: a scoped `timeout` shim records every `timeout … <cmd>` then runs the
+# wrapped command transparently. git_net is the ONLY caller that runs a git
+# network op as `timeout … git …`, so TIMEOUT_LOG carrying heal_push's
+# `git … push origin HEAD:main` PROVES it went through git_net (the test's own
+# bare `git push` helpers never touch `timeout`, so they stay out of the log).
+mkdir -p "$tmp/netbin"
+cat > "$tmp/netbin/timeout" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${TIMEOUT_LOG:-/dev/null}"
+while [ $# -gt 0 ]; do case "$1" in -*) shift ;; *) break ;; esac; done
+shift   # the DURATION
+exec "$@"
+SH
+chmod +x "$tmp/netbin/timeout"
+export PATH="$tmp/netbin:$PATH"
+export TIMEOUT_LOG="$tmp/timeout.log"; : > "$TIMEOUT_LOG"
+
 mkco() { # mkco <dir> — a checkout with one baseline commit; echoes pre_head
   git init -q "$1"; cd "$1"
   git config user.email t@t; git config user.name t
@@ -391,7 +408,13 @@ bare="$tmp/o10"; co="$tmp/co10"; pre="$(mkorigin "$bare" "$co")"
 advance "$bare" "$tmp/adv10" 'echo advance > advance.txt; git add -A'
 ( cd "$co" && sed -i s/base/fixed/ base.txt && git commit -aqm "rehearsal healer: tiny (sig10)" )
 rd="$tmp/rd10"; mkdir -p "$rd/logs"
+: > "$TIMEOUT_LOG"
 heal_push "$co" "$pre" "$rd" || fail "heal_push did not land after origin advanced"
+# #403: heal_push's fetch + push to origin are BOUNDED — they ran through git_net.
+grep -q 'git .*push origin HEAD:main' "$TIMEOUT_LOG" \
+  || fail "heal_push's push to origin must go through git_net (#403): $(cat "$TIMEOUT_LOG")"
+grep -q 'git .*fetch -q origin main' "$TIMEOUT_LOG" \
+  || fail "heal_push's fetch of origin/main must go through git_net (#403): $(cat "$TIMEOUT_LOG")"
 healed="$(git -C "$co" rev-parse HEAD)"
 git -C "$co" ls-remote origin main | grep -q "^$healed" || fail "healed commit not on origin/main"
 git -C "$co" fetch -q origin main

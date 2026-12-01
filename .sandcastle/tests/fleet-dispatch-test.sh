@@ -317,6 +317,23 @@ export FLEET_LANDING_MAIN_REF=main   # the throwaway repo tracks no origin/main
 rm -f "$FLEET_DISPATCH_REPORTS"/*.json; : >"$CURL_LOG"
 out="$(run once)"
 check "detection runs a pass and names the mode" 'grep -q "fleet-landing" <<<"$out" && grep -q "mode=shadow" <<<"$out"'
+# #403: the detection pass's per-checkout refs refresh is BOUNDED — it ran
+# through git_net. A scoped `timeout` logger (NOT globally — the loop test below
+# relies on the REAL timeout to TERM the loop) captures the `timeout … git …`
+# wrapper git_net emits; a bare `git fetch` would never reach the log.
+netbin403="$(tmpdir)"
+cat > "$netbin403/timeout" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${TIMEOUT_LOG:-/dev/null}"
+while [ $# -gt 0 ]; do case "$1" in -*) shift ;; *) break ;; esac; done
+shift   # the DURATION
+exec "$@"
+SH
+chmod +x "$netbin403/timeout"
+tlog403="$tmp/timeout403.log"; : >"$tlog403"
+PATH="$netbin403:$PATH" TIMEOUT_LOG="$tlog403" run once >/dev/null 2>&1 || true
+check "the detection refs refresh goes through git_net (#403, bounded)" \
+  'grep -q "git -C .* fetch -q origin" "$tlog403"'
 check "the stranded close (#10) is surfaced with its evidence" \
   'grep -q "LANDING stranded-close  Acme/det#10" <<<"$out" && grep -qi "absent from main" <<<"$out"'
 check "the cleanly-landed close (#11) is NOT surfaced" '! grep -q "Acme/det#11" <<<"$out"'

@@ -254,6 +254,34 @@ pass=$((pass+1))
 [ "$(claude_fingerprint tok-A)" != "tok-A" ] || fail "the fingerprint must never be the token itself"
 pass=$((pass+1))
 
+# --- #402: the pool-park ALERT inputs — both accounts named by fingerprint, and
+#     the standby surfaced as a likely-shared limit rather than as working cover.
+unset CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN_B CLAUDE_TOKEN_PRIMARY 2>/dev/null || true
+# claude_primary_fp / claude_standby_fp fingerprint the two CONFIGURED tokens
+# regardless of which is active. Primary falls back to CLAUDE_CODE_OAUTH_TOKEN
+# before a selection, then to the CLAUDE_TOKEN_PRIMARY snapshot.
+export CLAUDE_CODE_OAUTH_TOKEN="tok-A" CLAUDE_CODE_OAUTH_TOKEN_B="tok-B"
+[ "$(claude_primary_fp)" = "$(claude_fingerprint tok-A)" ] || fail "claude_primary_fp must fingerprint the primary token"
+[ "$(claude_standby_fp)" = "$(claude_fingerprint tok-B)" ] || fail "claude_standby_fp must fingerprint the standby token"
+export CLAUDE_TOKEN_PRIMARY="tok-A"; export CLAUDE_CODE_OAUTH_TOKEN="tok-B"   # active flipped to B after a failover
+[ "$(claude_primary_fp)" = "$(claude_fingerprint tok-A)" ] || fail "claude_primary_fp must prefer the CLAUDE_TOKEN_PRIMARY snapshot (B active)"
+[ "$(claude_standby_fp)" = "$(claude_fingerprint tok-B)" ] || fail "claude_standby_fp must still name B when B is active"
+# claude_limit_both_note: two DISTINCT tokens → both fingerprints + the
+# likely-shared observation; NEVER the raw token.
+note="$(claude_limit_both_note)"
+printf '%s' "$note" | grep -q "$(claude_fingerprint tok-A)" || fail "both-note must name account A by fingerprint: $note"
+printf '%s' "$note" | grep -q "$(claude_fingerprint tok-B)" || fail "both-note must name account B by fingerprint: $note"
+printf '%s' "$note" | grep -qi 'likely share' || fail "two distinct limited tokens must read as a likely-shared limit: $note"
+printf '%s' "$note" | grep -q 'tok-A\|tok-B' && fail "the both-note must never leak the raw token: $note"
+# the SAME token configured twice → it is literally one credential, so the note
+# says the standby can never add capacity (not merely "likely").
+export CLAUDE_TOKEN_PRIMARY="dup-tok"; export CLAUDE_CODE_OAUTH_TOKEN_B="dup-tok"
+samenote="$(claude_limit_both_note)"
+printf '%s' "$samenote" | grep -q 'SAME credential' || fail "one token in both slots must read as the SAME credential: $samenote"
+printf '%s' "$samenote" | grep -q "$(claude_fingerprint dup-tok)" || fail "the same-token note must still name the shared fingerprint: $samenote"
+unset CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN_B CLAUDE_TOKEN_PRIMARY
+pass=$((pass+1))
+
 # --- #200: two tokens on one host park INDEPENDENTLY --------------------------
 # The limit marker is keyed by the active token's fingerprint, so account A
 # exhausting its window parks only callers on A; a caller on B (its window still

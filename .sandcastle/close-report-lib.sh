@@ -682,6 +682,38 @@ cr_review_parse() {
     || _cr_review_fail "$rf"
 }
 
+# cr_review_skip_reason <claude-result-file> -> a short human reason naming WHICH
+# can-not-run signature tripped the SKIP (#397), for the loud skip notice. Mirrors
+# _cr_review_is_auth_error's three branches, most-specific first: an absent/empty
+# result (c), then an explicit /login+error prompt (a), then zero token usage (b).
+# A reviewer that genuinely RAN never reaches here (its verdict is parseable), so
+# the generic fallback is only a belt-and-braces tail. Always echoes one line.
+cr_review_skip_reason() {
+  local rf="${1:-}"
+  if [ -z "$rf" ] || [ ! -f "$rf" ] || [ ! -s "$rf" ]; then
+    printf '%s\n' "the reviewer wrote no output — claude did not run"
+    return 0
+  fi
+  if jq -e '
+      (type == "object")
+      and (((.result // "") | tostring) | test("/login|[Nn]ot logged in"))
+      and (((.terminal_reason // "") == "api_error") or ((.is_error // false) == true))
+    ' "$rf" >/dev/null 2>&1; then
+    printf '%s\n' 'claude -p is not logged in ("Not logged in · Please run /login")'
+    return 0
+  fi
+  if jq -e '
+      (type == "object")
+      and (.usage | type == "object")
+      and (((.usage.input_tokens // 0) | tonumber) == 0)
+      and (((.usage.output_tokens // 0) | tonumber) == 0)
+    ' "$rf" >/dev/null 2>&1; then
+    printf '%s\n' "the reviewer never reached the model (zero token usage — not authenticated, or an unusable review model)"
+    return 0
+  fi
+  printf '%s\n' "the reviewer could not run"
+}
+
 # cr_review_finding_lines <normalised-json> -> one `reviewer: <file>:<line> [<sev>]
 # <why>` line per finding on stdout. This is the verbatim form the gate folds
 # into the close's violation list on a `reject`, and surfaces in the park comment

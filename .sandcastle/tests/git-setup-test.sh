@@ -35,6 +35,9 @@ mkdir -p "$workdir/.sandcastle"
 cp "$here/../git-setup.sh" "$workdir/.sandcastle/git-setup.sh"
 cp "$here/../verdict-lib.sh" "$workdir/.sandcastle/verdict-lib.sh"
 cp "$here/../git-cred-lib.sh" "$workdir/.sandcastle/git-cred-lib.sh"
+# #403: git-setup.sh sources git-net-lib.sh (for git_net) relative to its own
+# dir, so the throwaway .sandcastle must carry it too (a real consumer's does).
+cp "$here/../git-net-lib.sh" "$workdir/.sandcastle/git-net-lib.sh"
 
 verdict="$work/verdict.txt"
 run_git_setup() { # run_git_setup <remote-url> [workflow]
@@ -48,6 +51,24 @@ run_git_setup() { # run_git_setup <remote-url> [workflow]
 printf 'stage=stale from a previous incident\nexit=1\n--- error lines ---\nold\n' > "$verdict"
 if ! run_git_setup "$origin" >/dev/null 2>&1; then fail "a healthy fetch must exit 0"; fi
 [ -f "$verdict" ] && fail "a clean git-setup run must leave no verdict (verdict_write's contract)"
+# #403: git-setup's fetch/clone are BOUNDED — they run through git_net
+# (`timeout … git …`), layered under the #53 retry posture. A scoped `timeout`
+# logger captures the wrapper; a bare `git fetch` would never reach it.
+netbin403="$work/netbin403"; mkdir -p "$netbin403"
+cat >"$netbin403/timeout" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${TIMEOUT_LOG:-/dev/null}"
+while [ $# -gt 0 ]; do case "$1" in -*) shift ;; *) break ;; esac; done
+shift
+exec "$@"
+SH
+chmod +x "$netbin403/timeout"
+: >"$work/t403.log"
+( cd "$workdir" && REPO_SLUG="x/y" FORGEJO_TOKEN=dummy WORKFLOW=swarm \
+    GIT_SETUP_VERDICT_PATH="$work/v403" GIT_SETUP_REMOTE_URL="$origin" \
+    PATH="$netbin403:$PATH" TIMEOUT_LOG="$work/t403.log" bash .sandcastle/git-setup.sh ) >/dev/null 2>&1 || true
+grep -qE "git (fetch origin main|clone )" "$work/t403.log" \
+  || fail "git-setup's fetch/clone must go through git_net (#403): $(cat "$work/t403.log")"
 
 # --- 1b) the remote is credential-free and the helper seam authenticates (#195)
 # The org-wide FORGEJO_TOKEN must never persist in the shared .git/config every

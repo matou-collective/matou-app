@@ -116,6 +116,43 @@ claude_active_fp() {
   claude_fingerprint "$tok"
 }
 
+# ── Pool-park ALERT inputs (#402) ─────────────────────────────────────────────
+#
+# When a host reaches the limit PARK with a standby configured, the active
+# account was limited, we failed over to the standby, and the standby was ALSO
+# limited within the same run's retry — seconds apart. So the host now has NO
+# usable account AND the standby added no capacity. The park alert must name the
+# host and BOTH accounts by fingerprint, and surface the standby as a LIKELY-
+# SHARED limit rather than as working cover — the 2026-11-29 outage, where both
+# tokens reported limited in the same minute while the standby had produced ~5
+# commits to the primary's ~164 that week. A token never reveals which account
+# it belongs to, so the shared-limit claim is OBSERVATIONAL, worded as such.
+
+# claude_primary_fp / claude_standby_fp — the fingerprints of the two configured
+# account tokens, INDEPENDENT of which is active right now, so the park alert
+# names both whichever account the failover left active. Primary rides
+# CLAUDE_TOKEN_PRIMARY (claude_select_token's snapshot) or, before any selection,
+# the bare CLAUDE_CODE_OAUTH_TOKEN; standby rides CLAUDE_CODE_OAUTH_TOKEN_B. Each
+# is empty when its token is unset (a single-account host).
+claude_primary_fp() { claude_fingerprint "${CLAUDE_TOKEN_PRIMARY:-${CLAUDE_CODE_OAUTH_TOKEN:-}}"; }
+claude_standby_fp() { claude_fingerprint "${CLAUDE_CODE_OAUTH_TOKEN_B:-}"; }
+
+# claude_limit_both_note — the park alert's account clause for the
+# BOTH-accounts-limited case (#402): names both accounts by fingerprint and flags
+# the standby as giving no cover. When the two tokens fingerprint IDENTICALLY the
+# standby is literally the same credential (it can never add capacity); otherwise
+# they are distinct tokens both limited in the same window — a LIKELY-SHARED
+# limit, stated observationally since a token does not reveal its account.
+claude_limit_both_note() {
+  local a b
+  a="$(claude_primary_fp)"; b="$(claude_standby_fp)"
+  if [ -n "$a" ] && [ "$a" = "$b" ]; then
+    printf 'both accounts use ONE token (fingerprint `%s`) — the standby is the SAME credential and can never add capacity' "$a"
+  else
+    printf 'account A (`%s`) and standby account B (`%s`) were BOTH limited in the same window — the standby gave no extra capacity, so the two tokens likely share one account/limit' "${a:-unknown}" "${b:-unknown}"
+  fi
+}
+
 # claude_limit_marker_path [fp] — the limit marker for a token fingerprint
 # (default: the active token's). Keyed by fp (#200) so one account exhausting its
 # window parks only ITS callers — never the other account, never another repo's

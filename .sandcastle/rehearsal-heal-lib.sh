@@ -22,6 +22,8 @@
 __rehearsal_heal_lib_here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=git-cred-lib.sh
 . "$__rehearsal_heal_lib_here/git-cred-lib.sh"
+# shellcheck source=git-net-lib.sh
+. "$__rehearsal_heal_lib_here/git-net-lib.sh"   # git_net (#401/#403) — heal_push's fetch/push/ls-remote run under a HARD wall-clock ceiling so a wedged call cannot hang the heal. Sourced here so git_net is in scope for every caller (rehearsal-report.sh, heal.sh).
 
 # HEAL_RAIL_REASON / HEAL_RAIL_SWARMABLE — set by heal_rails on every refusal so
 # the caller's ticket-on-refusal can name the rule that fired and route the
@@ -300,7 +302,7 @@ heal_push() {
   local co="$1" pre="$2" run_dir="$3" attempt base head errlog
   errlog="$run_dir/logs/healer-claude.err"
   for attempt in 1 2; do
-    git -C "$co" fetch -q origin main >>"$errlog" 2>&1 || true
+    git_net -C "$co" fetch -q origin main >>"$errlog" 2>&1 || true
     if ! git -C "$co" rebase origin/main >>"$errlog" 2>&1; then
       git -C "$co" rebase --abort >/dev/null 2>&1 || true
       echo "healer: rebase onto origin/main conflicted — reverting and filing"
@@ -316,9 +318,9 @@ heal_push() {
       git -C "$co" reset --hard "$pre" >/dev/null 2>&1 || true
       return 1
     fi
-    if git -C "$co" push origin HEAD:main >>"$errlog" 2>&1; then
+    if git_net -C "$co" push origin HEAD:main >>"$errlog" 2>&1; then
       head="$(git -C "$co" rev-parse HEAD)"
-      if git -C "$co" ls-remote origin main 2>/dev/null | grep -q "^$head"; then
+      if git_net -C "$co" ls-remote origin main 2>/dev/null | grep -q "^$head"; then
         return 0
       fi
       echo "healer: push reported ok but commit absent from origin/main — reverting and filing"

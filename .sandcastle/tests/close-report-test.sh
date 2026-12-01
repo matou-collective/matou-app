@@ -7,7 +7,23 @@
 # here we assert the network-facing behaviour ("code disposes").
 set -u
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-export PATH="$here/fakebin:$PATH"
+# #403: a scoped `timeout` shim records every `timeout … <cmd>` and then runs the
+# wrapped command transparently (it strips its own options + the duration, then
+# execs the rest). git_net is the ONLY thing that runs a git network call as
+# `timeout … git …`, so TIMEOUT_LOG carrying a `git … fetch` PROVES close-report's
+# gate_head fetch went through git_net (a bare `git fetch` would never reach it).
+# Scoped to its own dir — NOT the shared fakebin — so no other test sees it.
+netbin="$(mktemp -d)"
+cat > "$netbin/timeout" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${TIMEOUT_LOG:-/dev/null}"
+while [ $# -gt 0 ]; do case "$1" in -*) shift ;; *) break ;; esac; done
+shift   # the DURATION
+exec "$@"
+SH
+chmod +x "$netbin/timeout"
+export TIMEOUT_LOG="$netbin/timeout.log"; : > "$TIMEOUT_LOG"
+export PATH="$netbin:$here/fakebin:$PATH"
 export FORGEJO_TOKEN="ftok"
 export FORGEJO_API="http://fj.test/api/v1/repos/Matou/idss"
 
@@ -16,7 +32,7 @@ fail() { echo "FAIL: $1" >&2; exit 1; }
 ok()   { pass=$((pass + 1)); }
 
 # --- a throwaway repo with one real commit on main -------------------------
-repo="$(mktemp -d)"; trap 'rm -rf "$repo" "$FAKE_DIR"' EXIT
+repo="$(mktemp -d)"; trap 'rm -rf "$repo" "$FAKE_DIR" "$netbin"' EXIT
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
 git -C "$repo" init -q -b main
 printf 'a\n' > "$repo/src.go"; git -C "$repo" add -A; git -C "$repo" commit -qm c1
@@ -267,6 +283,28 @@ grep -qi 'could not run.*SKIPPING' "$FAKE_DIR/stdout.log" \
   || fail "RV-F: the reviewer-auth skip must be visible on stdout (#228)"; ok
 ! grep -qi 'reviewer output was unparseable' "$FAKE_DIR/forgejo.log" \
   || fail "RV-F: an auth error must NOT be treated as unparseable garbage (fail closed) (#228)"; ok
+
+# RV-F2 (#397) — a SKIP is LOUD, never a verdict: the posted comment reads "review
+# SKIPPED — reviewer could not run (<reason>)", names the branch that fired, and
+# does NOT render a `verdict unauthenticated` block (six weeks of silent skips
+# looked like reviews). A host-side SANDCASTLE_REVIEW marker is emitted so the host
+# can count consecutive skips.
+REVIEW_VERDICT=authfail run_close 444 "$good_env"; rc=$?
+grep -qi 'review SKIPPED' "$FAKE_DIR/forgejo.log" \
+  || fail "RV-F2: a skipped review must post a 'review SKIPPED' notice on the thread (#397)"; ok
+grep -qi 'reviewer could not run' "$FAKE_DIR/forgejo.log" \
+  || fail "RV-F2: the skip notice must name that the reviewer could not run (#397)"; ok
+grep -qi 'not logged in' "$FAKE_DIR/forgejo.log" \
+  || fail "RV-F2: the skip notice must carry the <reason> (not logged in) (#397)"; ok
+! grep -qi 'verdict.*unauthenticated' "$FAKE_DIR/forgejo.log" \
+  || fail "RV-F2: a skip must NOT render a verdict block (#397)"; ok
+grep -qE '^SANDCASTLE_REVIEW issue=444 status=skipped' "$FAKE_DIR/stdout.log" \
+  || fail "RV-F2: a skip must emit the host-side SANDCASTLE_REVIEW status=skipped marker (#397)"; ok
+
+# RV-F3 (#397) — a review that RAN emits status=ran so the host resets the counter.
+REVIEW_VERDICT=approve run_close 444 "$good_env"; rc=$?
+grep -qE '^SANDCASTLE_REVIEW issue=444 status=ran' "$FAKE_DIR/stdout.log" \
+  || fail "RV-F3: a review that ran must emit the SANDCASTLE_REVIEW status=ran marker (#397)"; ok
 
 # RV-G (#228) — the reviewer-prompt skeleton is resolved from the repo-root layout
 # (prompts/review-prompt.md) when there is no review-prompt.md beside the script,
@@ -626,6 +664,10 @@ st_env="$(jq -n --arg c "$h1" '{
 run_close_st 444 "$st_env" "$h0"; rc=$?
 [ "$rc" -eq 0 ] || fail "ST-1: a commit on the LIVE main (stale local origin/main) must verify after the refetch, got $rc: $(cat "$FAKE_DIR/stdout.log")"; ok
 close_stuck 444 || fail "ST-1: the issue must close once gate 1 refetches the live main head (no manual CR_MAIN_HEAD)"; ok
+# #403: that gate_head refetch is BOUNDED — it ran through git_net (`timeout … git`),
+# so a fetch wedged in connect/TLS/a credential helper can no longer hang the close.
+grep -q 'git .*fetch .*origin main' "$TIMEOUT_LOG" \
+  || fail "ST-1: the gate_head refetch must go through git_net (#403): $(cat "$TIMEOUT_LOG")"; ok
 
 # ST-2 — a commit that genuinely never landed on main (a side branch, pushed
 # nowhere): the refetch still happens, gate 1 refuses, and the refusal message

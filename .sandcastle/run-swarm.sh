@@ -40,6 +40,11 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # ── primitive libs (shared with the healer, the session runner, the reporter) ──
 # shellcheck source=limit-lib.sh
 . "$here/limit-lib.sh"
+# shellcheck source=git-net-lib.sh
+. "$here/git-net-lib.sh"
+# #393: no git network call below may hang on a silent forge — arm the stall
+# timeout once, here, so every git child (verify, the land ladder, sweeps) has it.
+git_net_guard
 # shellcheck source=fence-lib.sh
 . "$here/fence-lib.sh"
 # shellcheck source=sweep-lib.sh

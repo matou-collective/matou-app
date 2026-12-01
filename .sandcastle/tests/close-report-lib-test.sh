@@ -624,4 +624,26 @@ jq -n '{type:"result", result:"I looked at the diff and it seems fine to me.",
 jq -n '{type:"result", result:"{\"verdict\":\"approve\",\"findings\":[]}", usage:{input_tokens:0, output_tokens:0}}' > "$rf"
 [ "$(verdict_of)" = approve ] || fail "RV12d: a parseable verdict wins even with zero usage (#2155)"; ok
 
+# ==========================================================================
+# #397: cr_review_skip_reason — the loud SKIP notice names WHICH can-not-run
+# signature fired, mirroring _cr_review_is_auth_error's three branches. A skip
+# must never render as a verdict; the reason is what close-report.sh posts.
+# ==========================================================================
+# RSK1 — an empty/absent result (c): claude never ran, no output at all.
+: > "$rf"
+grep -qi "no output" <<<"$(cr_review_skip_reason "$rf")" \
+  || fail "RSK1: an empty result must read as the reviewer writing no output (#397)"; ok
+grep -qi "no output" <<<"$(cr_review_skip_reason "$repo/does-not-exist.json")" \
+  || fail "RSK1b: a missing result file must read as no output (#397)"; ok
+
+# RSK2 — an explicit /login + api_error (a): not logged in.
+jq -n '{type:"result", terminal_reason:"api_error", result:"Not logged in · Please run /login"}' > "$rf"
+grep -qi "not logged in" <<<"$(cr_review_skip_reason "$rf")" \
+  || fail "RSK2: a /login api_error must read as not logged in (#397)"; ok
+
+# RSK3 — zero usage with no /login text (b): never reached the model.
+jq -n '{duration_api_ms:0, usage:{input_tokens:0, output_tokens:0}}' > "$rf"
+grep -qi "never reached the model" <<<"$(cr_review_skip_reason "$rf")" \
+  || fail "RSK3: a zero-usage result must read as never reaching the model (#397)"; ok
+
 echo "close-report-lib: $pass checks passed"

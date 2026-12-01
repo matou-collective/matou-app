@@ -9,7 +9,21 @@ fail() { echo "FAIL: $1" >&2; exit 1; }
 pass=0
 tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/bin" "$tmp/run/artifacts" "$tmp/run/logs" "$tmp/state"
+# #403: a `timeout` shim records every `timeout … <cmd>` then runs the wrapped
+# command transparently. git_net is the only caller that runs a git network op
+# as `timeout … git …`, so TIMEOUT_LOG carrying the healer's `git … push origin`
+# PROVES rehearsal-report.sh's heal push went through git_net (the test's own
+# bare `git push` helpers never touch `timeout`, so they stay out of the log).
+cat > "$tmp/bin/timeout" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${TIMEOUT_LOG:-/dev/null}"
+while [ $# -gt 0 ]; do case "$1" in -*) shift ;; *) break ;; esac; done
+shift   # the DURATION
+exec "$@"
+SH
+chmod +x "$tmp/bin/timeout"
 export PATH="$tmp/bin:$PATH" FORGEJO_TOKEN=t REHEARSAL_STATE="$tmp/state" RACE_TMP="$tmp"
+export TIMEOUT_LOG="$tmp/timeout.log"; : > "$TIMEOUT_LOG"
 # Pin the drive issue: fixtures below are hardcoded to #378, but the ambient
 # environment (host .sandcastle/.env, re-minted independently — #493) may
 # export a different REHEARSAL_DRIVE_ISSUE. Without this the suite is not
@@ -409,8 +423,13 @@ advance_origin() {
 reset_case; export HEAL_MODE=healed-good
 advance_origin 'echo more > advance.txt'
 red_run "moved origin under the heal"
+: > "$TIMEOUT_LOG"
 bash "$here/../rehearsal-report.sh" "$tmp/run" 1 || fail "reporter exited non-zero (moved origin)"
 [ "$(git -C "$tmp/origin.git" rev-list --count main)" = "3" ] || fail "heal did not land atop the concurrent advance (#460)"
+# #403: the healer's clone/fetch/push to origin are BOUNDED — they ran through
+# git_net, so a wedged network op can no longer hold the drive's slot.
+grep -q 'git .*push origin HEAD:main' "$TIMEOUT_LOG" \
+  || fail "the heal push to origin must go through git_net (#403): $(cat "$TIMEOUT_LOG")"
 grep -q '378/comments' "$CURL_LOG" || fail "no #378 healer comment on the rebased heal"
 grep -q '"title"' "$CURL_LOG" && fail "an issue was filed despite a successful rebased heal"
 pass=$((pass+1))

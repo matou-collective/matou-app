@@ -151,7 +151,7 @@ PATH="$tmp/bin:/usr/bin:/bin" SWARM_POLICY_LANDING=push \
   landing_stage Matou/matou-app '[{"number":7}]' start || RC=$?
 [ "$RC" = 1 ] || fail "an unlandable push must fail the run, got $RC"
 [ "$SWARM_EXIT_REASON" = "push-parked-on-rescue" ] || fail "the reason must name the park, got '$SWARM_EXIT_REASON'"
-grep -q 'push origin HEAD:refs/heads/sandcastle/rescue-' "$GIT_LOG" \
+grep -q 'push --no-verify origin HEAD:refs/heads/sandcastle/rescue-' "$GIT_LOG" \
   || fail "the commits must be parked on a rescue branch: $(cat "$GIT_LOG")"
 grep -q 'commits parked on' "$NOTIFY_LOG" || fail "the park must alarm so a human cherry-picks: $(cat "$NOTIFY_LOG")"
 grep -q 'will NOT retry' "$NOTIFY_LOG" || fail "the alarm must say the issues will not retry"
@@ -237,6 +237,83 @@ PATH="$tmp/bin:/usr/bin:/bin" SWARM_POLICY_LANDING=push \
 grep -q 'does NOT exist' "$NOTIFY_LOG" || fail "the alarm must say the rescue branch does not exist: $(cat "$NOTIFY_LOG")"
 grep -q 'deadbee0' "$NOTIFY_LOG" || fail "the alarm must name the SHA the commits sit at: $(cat "$NOTIFY_LOG")"
 grep -q 'will NOT retry' "$NOTIFY_LOG" || fail "the alarm must say the issues will not retry"
+pass=$((pass+1))
+
+# --- 8b. #391: a LOST RACE is retried, not parked. On a pool, another host can
+#         advance main while this host's pre-push gate runs (minutes, where the
+#         consumer's gate is its whole suite), so the one rebase-and-push the old
+#         ladder allowed lost again and parked work that would have landed on the
+#         next try. Rejected three times, accepted on the fourth: it LANDS. -------
+cat > "$tmp/bin/git" <<'SH'
+#!/usr/bin/env bash
+echo "git $*" >> "${GIT_LOG:?}"
+case "$*" in
+  "push origin HEAD:main")
+    n="$(cat "${PUSH_COUNT:?}" 2>/dev/null || echo 0)"; n=$((n + 1)); echo "$n" > "$PUSH_COUNT"
+    if [ "$n" -le "${REJECT_FIRST:-0}" ]; then
+      echo " ! [rejected]        HEAD -> main (fetch first)" >&2
+      echo "error: failed to push some refs to 'origin'" >&2
+      exit 1
+    fi ;;
+  "merge-base --is-ancestor HEAD origin/main") exit 1 ;;  # HEAD carries commits
+esac
+exit 0                                     # every fetch + rebase replays cleanly
+SH
+chmod +x "$tmp/bin/git"
+export PUSH_COUNT="$tmp/push-count"
+: > "$GIT_LOG"; : > "$NOTIFY_LOG"; rm -f "$PUSH_COUNT"; SWARM_EXIT_REASON=""
+RC=0
+PATH="$tmp/bin:/usr/bin:/bin" SWARM_POLICY_LANDING=push REJECT_FIRST=3 \
+  landing_stage Matou/matou-app '[{"number":7}]' start || RC=$?
+[ "$RC" = 0 ] || fail "#391: a push rejected 3 times then accepted must LAND, got rc $RC ($SWARM_EXIT_REASON)"
+[ "$(grep -c '^git push origin HEAD:main$' "$GIT_LOG")" = 4 ] \
+  || fail "#391: the ladder must push until main accepts (4 pushes): $(cat "$GIT_LOG")"
+[ "$(grep -c '^git rebase origin/main$' "$GIT_LOG")" = 3 ] \
+  || fail "#391: every retry must rebase onto the freshly fetched main (3 rebases): $(cat "$GIT_LOG")"
+! grep -q 'refs/heads/sandcastle/rescue-' "$GIT_LOG" || fail "#391: a land that succeeded on a retry must NOT park: $(cat "$GIT_LOG")"
+[ ! -s "$NOTIFY_LOG" ] || fail "#391: a land that succeeded on a retry must not alarm: $(cat "$NOTIFY_LOG")"
+pass=$((pass+1))
+
+# --- 8c. #391: the retry is BOUNDED. A main that never accepts parks after
+#         LANDING_PUSH_RETRIES rebase-and-push rounds (the first push + the bound),
+#         and the park is UNGATED — a rescue branch never auto-lands, so the same
+#         slow pre-push gate must not stand between the commits and the forge
+#         (the ruling landing_park_hook_refusal already applies, #346). ----------
+: > "$GIT_LOG"; : > "$NOTIFY_LOG"; rm -f "$PUSH_COUNT"; SWARM_EXIT_REASON=""
+RC=0
+PATH="$tmp/bin:/usr/bin:/bin" SWARM_POLICY_LANDING=push REJECT_FIRST=99 LANDING_PUSH_RETRIES=2 \
+  landing_stage Matou/matou-app '[{"number":7}]' start || RC=$?
+[ "$RC" = 1 ] || fail "#391: a main that never accepts must still fail the run, got $RC"
+[ "$(grep -c '^git push origin HEAD:main$' "$GIT_LOG")" = 3 ] \
+  || fail "#391: the ladder must stop at the bound (1 push + 2 retries): $(cat "$GIT_LOG")"
+[ "$SWARM_EXIT_REASON" = "push-parked-on-rescue" ] || fail "#391: past the bound the commits are parked, got '$SWARM_EXIT_REASON'"
+grep -q '^git push --no-verify origin HEAD:refs/heads/sandcastle/rescue-' "$GIT_LOG" \
+  || fail "#391: the park must bypass the pre-push gate (--no-verify): $(cat "$GIT_LOG")"
+pass=$((pass+1))
+
+# --- 8d. #391: a TRANSPORT fault is not a lost race. When a retry's push cannot
+#         reach the forge the ladder stops hammering it and parks at once. -------
+cat > "$tmp/bin/git" <<'SH'
+#!/usr/bin/env bash
+echo "git $*" >> "${GIT_LOG:?}"
+case "$*" in
+  "push origin HEAD:main")
+    n="$(cat "${PUSH_COUNT:?}" 2>/dev/null || echo 0)"; n=$((n + 1)); echo "$n" > "$PUSH_COUNT"
+    if [ "$n" = 1 ]; then echo " ! [rejected]        HEAD -> main (fetch first)" >&2
+    else echo "fatal: unable to access 'https://fj.test/': Failed to connect" >&2; fi
+    exit 1 ;;
+  "merge-base --is-ancestor HEAD origin/main") exit 1 ;;
+esac
+exit 0
+SH
+chmod +x "$tmp/bin/git"
+: > "$GIT_LOG"; : > "$NOTIFY_LOG"; rm -f "$PUSH_COUNT"; SWARM_EXIT_REASON=""
+RC=0
+PATH="$tmp/bin:/usr/bin:/bin" SWARM_POLICY_LANDING=push \
+  landing_stage Matou/matou-app '[{"number":7}]' start || RC=$?
+[ "$RC" = 1 ] || fail "#391: an unreachable forge must fail the run, got $RC"
+[ "$(grep -c '^git push origin HEAD:main$' "$GIT_LOG")" = 2 ] \
+  || fail "#391: a transport fault must stop the retry loop (2 pushes, not the bound): $(cat "$GIT_LOG")"
 pass=$((pass+1))
 
 # --- 9. #193: the HOST lands main only AFTER verify. Two proofs. -------------

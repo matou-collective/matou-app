@@ -90,9 +90,27 @@ run_heal() {
     "$@" bash "$here/../heal.sh" 2>&1
 }
 
+# #403: a transparent `timeout` shim records every `timeout … <cmd>` then runs
+# the wrapped command. git_net is the only caller that runs a git op as
+# `timeout … git …`, so TIMEOUT_LOG carrying `git … clone` PROVES run_agent's
+# repair-checkout clone went through git_net. It execs through, so the agent's
+# own `timeout … $HEAL_AGENT_CMD` still runs exactly as before.
+netbin403="$work/netbin403"; mkdir -p "$netbin403"
+cat >"$netbin403/timeout" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${TIMEOUT_LOG:-/dev/null}"
+while [ $# -gt 0 ]; do case "$1" in -*) shift ;; *) break ;; esac; done
+shift
+exec "$@"
+SH
+chmod +x "$netbin403/timeout"
+: >"$work/t403.log"
+
 # 1st hook: new signature → stub agent runs, diagnosis posted, ledger written
-out="$(run_heal)"
+out="$(run_heal PATH="$netbin403:$PATH" TIMEOUT_LOG="$work/t403.log")"
 echo "$out" | grep -q "CLASS: harness-infra" || fail "first run should post the diagnosis"
+grep -q "git .*clone -q" "$work/t403.log" \
+  || fail "#403: run_agent's repair-checkout clone must go through git_net: $(cat "$work/t403.log")"
 [ "$(ls "$work/state" | wc -l)" -eq 1 ] || fail "one ledger entry expected"
 sig="$(ls "$work/state")"
 grep -q "repaired=1" "$work/state/$sig" || fail "ACTION-TAKEN != none should mark repaired=1"

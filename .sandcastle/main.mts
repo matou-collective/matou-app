@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, wri
 import { tmpdir } from "node:os";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { captureAttemptsSink } from "./attempts-sink.mts";
 import { resolveBranchStrategy } from "./branch-strategy.mts";
 
 // Simple loop: an agent that picks ready tasks one by one and closes them.
@@ -487,6 +488,11 @@ try {
   });
 } catch (err) {
   if (cancelTimer) clearInterval(cancelTimer);
+  // #393: a FAILED run can still carry closes — a worker closes its ticket, then
+  // the run reds for an unrelated reason. Copy the attempts sink out BEFORE the
+  // teardown here too, or the host's #283 reconcile reads an empty sink and the
+  // close outlives its unlanded commit (run 8375, 2026-11-28).
+  captureAttemptsSink(HOST_ATTEMPTS_DIR, process.env.SWARM_HOST_ATTEMPTS_SINK);
   driveMirrorStop();
   if (cancelController.signal.aborted) {
     // #612: a deliberate operator stop, not a crash. Sandcastle's `signal`
@@ -514,30 +520,15 @@ if (cancelTimer) clearInterval(cancelTimer);
 // later iteration's) from swarm.db. Read HERE, not in record-run-result.sh: the mount
 // is gone by the time it runs. Best-effort — an absent sink (a bare run, or a
 // best-effort skip) leaves it empty and the recorder falls back to result.stdout.
-let attemptsSink = "";
-try {
-  attemptsSink = readFileSync(`${HOST_ATTEMPTS_DIR}/attempts.log`, "utf8");
-} catch {
-  // best effort — no sink written this run
-}
 // #2112: the #283 stranded-close reconcile (execute-lib.sh, the OTHER host-side
 // consumer of this same sink) reads EXECUTE_ATTEMPTS_SINK only AFTER this process
 // exits — but driveMirrorStop() below rmSync's HOST_ATTEMPTS_DIR on every exit path,
-// so a sink left inside the run-scoped mount is gone before execute-lib can read it
-// and the #2106 union silently degrades to the truncatable log grep. Persist the
-// captured sink to a host path OUTSIDE the mount (run-swarm.sh's
-// SWARM_HOST_ATTEMPTS_SINK, cleaned by its EXIT trap) that outlives this teardown —
-// symmetric to the read-before-teardown just above (#2110). Best-effort: a bare run
-// (no env var) or a write error leaves it empty and execute-lib falls back to the
-// log grep, exactly as before.
-const attemptsSinkPersist = process.env.SWARM_HOST_ATTEMPTS_SINK;
-if (attemptsSinkPersist) {
-  try {
-    writeFileSync(attemptsSinkPersist, attemptsSink);
-  } catch (err) {
-    console.log(`worker: could not persist the attempts sink for the #283 reconcile (reconcile mirror only, non-fatal): ${err}`);
-  }
-}
+// so the sink is ALSO persisted to a host path OUTSIDE the mount (run-swarm.sh's
+// SWARM_HOST_ATTEMPTS_SINK, cleaned by its EXIT trap). captureAttemptsSink does
+// both, and the catch path above calls it too (#393). Best-effort: a bare run (no
+// env var) or a write error leaves it empty and execute-lib falls back to the
+// log grep.
+const attemptsSink = captureAttemptsSink(HOST_ATTEMPTS_DIR, process.env.SWARM_HOST_ATTEMPTS_SINK);
 driveMirrorStop();
 
 // #574: RunResult capture — this used to be discarded entirely, leaving

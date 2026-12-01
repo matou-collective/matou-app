@@ -23,9 +23,22 @@ case "${1:-}" in
       *HEAD:main|*HEAD:refs/heads/main)
         # #346: a failed push to main can carry stderr the ladder classifies
         # (a local hook refusal vs a transport fatal); emit $MAIN_PUSH_STDERR.
+        # #393: MAIN_PUSH_RC_SEQ="1 0" scripts successive pushes to main (the last
+        # value repeats) — a rejected first push, then an accepted rebased one.
+        if [ -n "${MAIN_PUSH_RC_SEQ:-}" ]; then
+          n="$(grep -c -E 'HEAD:(refs/heads/)?main$' "$GIT_PUSHES")"
+          # shellcheck disable=SC2086
+          set -- $MAIN_PUSH_RC_SEQ; [ "$n" -gt "$#" ] && n=$#
+          eval "rc=\${$n}"; [ "$rc" = 0 ] || echo " ! [rejected]        HEAD -> main (fetch first)" >&2
+          exit "$rc"
+        fi
         [ -n "${MAIN_PUSH_STDERR:-}" ] && printf '%s\n' "$MAIN_PUSH_STDERR" >&2
         exit "${MAIN_PUSH_RC:-0}" ;;                                   # clean push / initial attempt
-      *refs/heads/sandcastle/rescue-*)  exit "${RESCUE_PUSH_RC:-0}" ;; # the park/PR branch push
+      *refs/heads/sandcastle/rescue-*)  # the park/PR branch push
+        # #400: a failed rescue push can carry stderr the resolved-conflict park
+        # classifies (a transport fatal vs anything else); emit $RESCUE_PUSH_STDERR.
+        [ -n "${RESCUE_PUSH_STDERR:-}" ] && printf '%s\n' "$RESCUE_PUSH_STDERR" >&2
+        exit "${RESCUE_PUSH_RC:-0}" ;;
       *) exit 0 ;;                                                     # agent/issue-<N>, …
     esac ;;
   # the empty-shell guard's probe (matou-app#145): $AHEAD commits beyond main
@@ -43,6 +56,21 @@ case "${1:-}" in
 esac
 SH
 chmod +x "$tmp/bin/git"
+
+# timeout shim (#401/#403) — git_net is the ONLY thing that runs a git network
+# call as `timeout --kill-after=10 <secs> git …`, so recording every `timeout`
+# invocation and then running the wrapped command (transparently) lets the
+# assertions below PROVE a push/fetch went through git_net: a bare `git push`
+# would never reach this log. It strips its own leading options + the duration,
+# then execs the rest, so it is behaviourally invisible to every other test.
+cat > "$tmp/bin/timeout" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${TIMEOUT_LOG:-/dev/null}"
+while [ $# -gt 0 ]; do case "$1" in -*) shift ;; *) break ;; esac; done
+shift   # the DURATION
+exec "$@"
+SH
+chmod +x "$tmp/bin/timeout"
 
 # claude shim — the rebase resolver (#207). Record its argv (so the test proves
 # the allowlist and the dropped --dangerously-skip-permissions) and, when asked,
@@ -110,12 +138,13 @@ export GIT_PUSHES="$tmp/pushes.log" CALLS_LOG="$tmp/calls.log" BODIES_LOG="$tmp/
 # #207: route every landing alert to the notify shim (read at call time by
 # _landing_notify) rather than Mattermost; captured in $NOTIFY_LOG.
 export LANDING_NOTIFY="$tmp/bin/notify" NOTIFY_LOG="$tmp/notify.log" CLAUDE_ARGV="$tmp/argv.log"
+export TIMEOUT_LOG="$tmp/timeout.log"
 # The tracker's label set the curl shim serves (#114 blocked path reads id 48;
 # the #283 reconcile overrides it to add ready-for-session). Default here so the
 # single-quoted JSON keeps its real double quotes (a `<<'SH'` heredoc would turn
 # any escaped quote literal).
 export LABELS_JSON='[{"id":48,"name":"agent-blocked"}]'
-: > "$GIT_PUSHES"; : > "$CALLS_LOG"; : > "$BODIES_LOG"; : > "$NOTIFY_LOG"; : > "$CLAUDE_ARGV"
+: > "$GIT_PUSHES"; : > "$CALLS_LOG"; : > "$BODIES_LOG"; : > "$NOTIFY_LOG"; : > "$CLAUDE_ARGV"; : > "$TIMEOUT_LOG"
 
 # shellcheck source=../landing-lib.sh
 . "$here/../landing-lib.sh"
@@ -126,7 +155,7 @@ export LABELS_JSON='[{"id":48,"name":"agent-blocked"}]'
 
 pass=0 fail=0
 check() { if eval "$2"; then pass=$((pass + 1)); else fail=$((fail + 1)); echo "FAIL: $1"; fi; }
-reset() { : > "$GIT_PUSHES"; : > "$CALLS_LOG"; : > "$BODIES_LOG"; }
+reset() { : > "$GIT_PUSHES"; : > "$CALLS_LOG"; : > "$BODIES_LOG"; : > "$TIMEOUT_LOG"; }
 
 # --- landing_branch_for / landing_pr_body — the pure primitives -------------
 check "landing_branch_for is agent/issue-<N>" '[ "$(landing_branch_for 7)" = "agent/issue-7" ]'
@@ -142,6 +171,11 @@ check "push mode pushes HEAD:refs/heads/main" \
   'grep -q "push origin HEAD:refs/heads/main" "$GIT_PUSHES"'
 check "push mode never pushes an agent branch" \
   '! grep -q "agent/issue-7" "$GIT_PUSHES"'
+# #403: the push to main is BOUNDED — it ran through git_net (the only thing
+# that wraps a git network call in `timeout … git …`), so a hung push can no
+# longer hold a host slot for the whole run limit.
+check "push mode's push to main goes through git_net (bounded)" \
+  'grep -q "git push origin HEAD:refs/heads/main" "$TIMEOUT_LOG"'
 # idss ADR 0267: landing is resolved PER TICKET, so a push-default repo reads the
 # ticket's labels once (is it `landing-pr`?) — that ONE GET is the feature. It
 # still opens no PR and writes nothing.
@@ -423,7 +457,7 @@ check "sweep makes no merge on a pending PR" '! grep -q "^MERGED$" "$CALLS_LOG"'
 # A drivable completion seam for the resolver: $REBASE_IN_PROGRESS says whether
 # the headless claude actually finished the rebase.
 landing_rebase_in_progress() { [ "${REBASE_IN_PROGRESS:-}" = 1 ]; }
-clear207() { : > "$GIT_PUSHES"; : > "$CALLS_LOG"; : > "$BODIES_LOG"; : > "$NOTIFY_LOG"; : > "$CLAUDE_ARGV"; }
+clear207() { : > "$GIT_PUSHES"; : > "$CALLS_LOG"; : > "$BODIES_LOG"; : > "$NOTIFY_LOG"; : > "$CLAUDE_ARGV"; : > "$TIMEOUT_LOG"; }
 
 # --- clean push: the first push to main succeeds -> lands, no rebase, no claude
 clear207
@@ -458,8 +492,8 @@ clear207
 rc=0; ( MAIN_PUSH_RC=1 REBASE_RC=1 REBASE_IN_PROGRESS=0 LANDING_TEST_CMD=true \
         OPEN_PULLS="$tmp/no-pulls.json" landing_push_main_with_rescue coa ) >/dev/null 2>&1 || rc=$?
 check "#207 conflict+green opens a rescue PR" 'grep -q "^PR_CREATED$" "$CALLS_LOG"'
-check "#207 conflict+green pushes the rescue branch" \
-  'grep -q "push origin HEAD:refs/heads/sandcastle/rescue-" "$GIT_PUSHES"'
+check "#207 conflict+green pushes the rescue branch with the hook bypassed (--no-verify, #400)" \
+  'grep -q "push --no-verify origin HEAD:refs/heads/sandcastle/rescue-" "$GIT_PUSHES"'
 check "#207 conflict+green NEVER pushes the conflict HEAD to main (only the initial failed attempt)" \
   '[ "$(grep -c "push origin HEAD:main" "$GIT_PUSHES")" = "1" ]'
 check "#207 conflict+green's PR carries the #207 rescue title" 'grep -q "Rebase-conflict rescue" "$BODIES_LOG"'
@@ -470,13 +504,50 @@ check "#207 conflict+green fails the land so main is untouched (rc 1)" '[ "$rc" 
 clear207
 rc=0; ( MAIN_PUSH_RC=1 REBASE_RC=1 REBASE_IN_PROGRESS=0 LANDING_TEST_CMD=false \
         landing_push_main_with_rescue coa ) >/dev/null 2>&1 || rc=$?
-check "#207 conflict+red parks on a rescue branch" \
-  'grep -q "push origin HEAD:refs/heads/sandcastle/rescue-" "$GIT_PUSHES"'
+check "#207 conflict+red parks on a rescue branch with the hook bypassed (--no-verify, #400)" \
+  'grep -q "push --no-verify origin HEAD:refs/heads/sandcastle/rescue-" "$GIT_PUSHES"'
 check "#207 conflict+red opens NO PR" '! grep -q "^PR_CREATED$" "$CALLS_LOG"'
 check "#207 conflict+red never pushes the resolved HEAD to main" \
   '[ "$(grep -c "push origin HEAD:main" "$GIT_PUSHES")" = "1" ]'
 check "#207 conflict+red pages a FAILED re-test" 'grep -q "FAILED its re-test" "$NOTIFY_LOG"'
 check "#207 conflict+red fails the land (rc 1)" '[ "$rc" = 1 ]'
+
+# --- #400: the resolved-conflict rescue park must NOT be stoppable by a LOCAL
+# pre-push hook — it pushes with the hook bypassed (--no-verify), like its two
+# sibling parks. With the hook bypassed a red suite / flake / hook fault on the
+# resolved tree can never strand the resolved work. The conflict+green/red cases
+# above already prove the park push carries --no-verify and the branch is created.
+# When the park push GENUINELY fails, the alarm/reason must reflect the CLASSIFIED
+# cause: "forge unreachable" + the unreachable reason ONLY for a transport fault.
+#
+# transport fatal on the rescue push -> the honest forge-unreachable reason/alarm.
+clear207; SWARM_EXIT_REASON=""
+MAIN_PUSH_RC=1 REBASE_RC=1 REBASE_IN_PROGRESS=0 LANDING_TEST_CMD=true \
+  OPEN_PULLS="$tmp/no-pulls.json" RESCUE_PUSH_RC=1 \
+  RESCUE_PUSH_STDERR="fatal: unable to access 'https://git.x/r': Could not resolve host: git.x" \
+  landing_push_main_with_rescue coa >/dev/null 2>&1 || true
+check "#400 resolved-park transport failure uses --no-verify for the rescue push" \
+  'grep -q "push --no-verify origin HEAD:refs/heads/sandcastle/rescue-" "$GIT_PUSHES"'
+check "#400 resolved-park transport failure sets the unreachable reason" \
+  '[ "$SWARM_EXIT_REASON" = "rebase-resolved-rescue-unreachable" ]'
+check "#400 resolved-park transport failure alarms the forge is unreachable (branch does NOT exist)" \
+  'grep -q "forge is unreachable" "$NOTIFY_LOG" && grep -q "does NOT exist" "$NOTIFY_LOG"'
+check "#400 resolved-park transport failure opens no PR (the push failed first)" \
+  '! grep -q "^PR_CREATED$" "$CALLS_LOG"'
+
+# a NON-transport park failure (a server rejection / generic refusal) must NOT be
+# mislabelled "forge unreachable" -> a distinct honest reason + alarm.
+clear207; SWARM_EXIT_REASON=""
+MAIN_PUSH_RC=1 REBASE_RC=1 REBASE_IN_PROGRESS=0 LANDING_TEST_CMD=true \
+  OPEN_PULLS="$tmp/no-pulls.json" RESCUE_PUSH_RC=1 \
+  RESCUE_PUSH_STDERR="error: failed to push some refs to 'origin'" \
+  landing_push_main_with_rescue coa >/dev/null 2>&1 || true
+check "#400 resolved-park non-transport failure sets a distinct (not unreachable) reason" \
+  '[ "$SWARM_EXIT_REASON" = "rebase-resolved-rescue-rejected" ]'
+check "#400 resolved-park non-transport failure never claims the forge is unreachable" \
+  '! grep -q "forge is unreachable" "$NOTIFY_LOG"'
+check "#400 resolved-park non-transport failure denies a transport fault but still says the branch does NOT exist" \
+  'grep -q "NOT a transport fault" "$NOTIFY_LOG" && grep -q "does NOT exist" "$NOTIFY_LOG"'
 
 # --- limit refusal -> quiet DEFER, nothing pushed, no PR, no rescue branch
 clear207
@@ -494,8 +565,8 @@ check "#207 limit refusal fails the land (rc 1)" '[ "$rc" = 1 ]'
 # --- no pinned test command -> cannot verify -> park, never land (fail closed)
 clear207
 rc=0; ( MAIN_PUSH_RC=1 REBASE_RC=1 REBASE_IN_PROGRESS=0 landing_push_main_with_rescue coa ) >/dev/null 2>&1 || rc=$?
-check "#207 unset LANDING_TEST_CMD parks on a rescue branch, never main (fail closed)" \
-  'grep -q "push origin HEAD:refs/heads/sandcastle/rescue-" "$GIT_PUSHES" && [ "$(grep -c "push origin HEAD:main" "$GIT_PUSHES")" = "1" ]'
+check "#207 unset LANDING_TEST_CMD parks on a rescue branch (--no-verify, #400), never main (fail closed)" \
+  'grep -q "push --no-verify origin HEAD:refs/heads/sandcastle/rescue-" "$GIT_PUSHES" && [ "$(grep -c "push origin HEAD:main" "$GIT_PUSHES")" = "1" ]'
 check "#207 unset LANDING_TEST_CMD opens no PR" '! grep -q "^PR_CREATED$" "$CALLS_LOG"'
 
 # --- resolver ran but could NOT finish the rebase (not a limit) -> honest park.
@@ -508,7 +579,7 @@ rc=0; ( MAIN_PUSH_RC=1 REBASE_RC=1 REBASE_IN_PROGRESS=1 ANCESTOR_RC=1 \
         CLAUDE_REFUSAL="I attempted the merge but the conflict is beyond what I can reconcile." \
         landing_push_main_with_rescue coa ) >/dev/null 2>&1 || rc=$?
 check "#207 resolver-failed falls through to the honest rescue park" \
-  'grep -q "push origin HEAD:refs/heads/sandcastle/rescue-" "$GIT_PUSHES"'
+  'grep -q "push --no-verify origin HEAD:refs/heads/sandcastle/rescue-" "$GIT_PUSHES"'
 check "#207 resolver-failed opens no PR, never pushes the HEAD to main" \
   '! grep -q "^PR_CREATED$" "$CALLS_LOG" && [ "$(grep -c "push origin HEAD:main" "$GIT_PUSHES")" = "1" ]'
 check "#207 resolver-failed fails the land (rc 1)" '[ "$rc" = 1 ]'
@@ -530,7 +601,7 @@ check "#383 the kept resolver log carries the resolver's output" \
 check "#383 the park alarm names where the resolver log was kept" \
   'grep -q "log is kept at" "$NOTIFY_LOG"'
 check "#383 a kept-log failed resolve still parks on a rescue branch (unchanged)" \
-  'grep -q "push origin HEAD:refs/heads/sandcastle/rescue-" "$GIT_PUSHES"'
+  'grep -q "push --no-verify origin HEAD:refs/heads/sandcastle/rescue-" "$GIT_PUSHES"'
 
 # A REFUSED resolve (usage limit / auth) is self-explaining — its log is still
 # removed; ONLY the undiagnosable `failed` case is kept (#383).
@@ -564,6 +635,8 @@ check "#207 resolver NEVER passes --dangerously-skip-permissions" \
 cat > "$tmp/bin/claude" <<'SH'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "${CLAUDE_ARGV:-/dev/null}"
+# #395: record the commit editor the resolver was handed in its ENVIRONMENT.
+printf '%s\n' "${GIT_EDITOR-unset}" > "${CLAUDE_EDITOR_SEEN:-/dev/null}"
 # emulate the variadic --allowedTools: a positional AFTER it is swallowed.
 idx=0; allowed_idx=-1; prompt_idx=-1
 for a in "$@"; do
@@ -580,13 +653,16 @@ exit 0
 SH
 chmod +x "$tmp/bin/claude"
 export RESOLVE_DONE="$tmp/resolve-done"
+export CLAUDE_EDITOR_SEEN="$tmp/claude-editor-seen"
 # the real completion seam now reads whether the stub actually resolved — NOT an env
 # knob — so only a correctly-delivered prompt can produce a `resolved` verdict.
 landing_rebase_in_progress() { [ ! -e "${RESOLVE_DONE:-/nonexistent}" ]; }
 
 # --- the fixed argv: prompt before --allowedTools -> the resolver RUNS and resolves
-clear207; rm -f "$RESOLVE_DONE"
-rc=0; ( MAIN_PUSH_RC=1 REBASE_RC=1 LANDING_TEST_CMD=true \
+clear207; rm -f "$RESOLVE_DONE" "$CLAUDE_EDITOR_SEEN"
+# (#395: GIT_EDITOR is UNSET for this run, so the editor the stub sees can only be
+# the one the resolver's invocation sets — never one inherited from the test's caller.)
+rc=0; ( unset GIT_EDITOR; MAIN_PUSH_RC=1 REBASE_RC=1 LANDING_TEST_CMD=true \
         OPEN_PULLS="$tmp/no-pulls.json" landing_push_main_with_rescue coa ) >/dev/null 2>&1 || rc=$?
 check "#364 the prompt reaches claude BEFORE --allowedTools (not swallowed)" \
   'grep -q -- "-p .*mid-rebase with conflicts" "$CLAUDE_ARGV"'
@@ -595,6 +671,27 @@ check "#364 a valid invocation resolves the conflict (the resolver actually runs
 check "#364 conflict+resolved+green routes to a rescue PR" 'grep -q "^PR_CREATED$" "$CALLS_LOG"'
 check "#364 conflict+resolved never pushes the resolved HEAD to main" \
   '[ "$(grep -c "push origin HEAD:main" "$GIT_PUSHES")" = "1" ]'
+
+# --- #395: the resolver was refused its OWN last command. The prompt asked for
+# 'GIT_EDITOR=true git rebase --continue'; the allowlist grants `Bash(git rebase:*)`,
+# and a command that starts with an environment assignment does not match it. So
+# every conflict was merged, staged, and then left mid-rebase -> `failed` -> a park
+# and a page. The editor is now silenced in the resolver's ENVIRONMENT and the
+# prompt names only command shapes the allowlist matches as written. A stub cannot
+# emulate the CLI's permission matcher, so these pin the two halves of the contract:
+# what the resolver is handed, and what it is asked to type.
+check "#395 the resolver runs with GIT_EDITOR=true in its environment" \
+  '[ "$(cat "$CLAUDE_EDITOR_SEEN" 2>/dev/null)" = "true" ]'
+check "#395 the prompt asks for NO environment-prefixed command" \
+  '! grep -Eq "[A-Z_]+=[^ ]+ git " "$CLAUDE_ARGV"'
+check "#395 the prompt asks for a plain git rebase --continue" \
+  'grep -q "run .git rebase --continue." "$CLAUDE_ARGV"'
+check "#395 the prompt tells the resolver to run each git command bare and alone" \
+  'grep -q "BARE and ALONE" "$CLAUDE_ARGV"'
+check "#395 the allowlist is NOT widened (still exactly the #207 verbs)" \
+  '[ "$LANDING_RESOLVE_ALLOWED_TOOLS" = "Edit,Write,Bash(git add:*),Bash(git rebase:*),Bash(git status:*),Bash(git diff:*)" ]'
+check "#395 every git command the prompt names is one the allowlist grants" \
+  'for v in add status diff rebase; do case "$LANDING_RESOLVE_ALLOWED_TOOLS" in *"Bash(git $v:*)"*) ;; *) exit 1 ;; esac; done'
 
 # --- #374: the resolver prompt describes the POST-#196/#287 STATUS.md shape.
 # It used to tell the resolver to "keep both milestone-log entries" and "merge
@@ -830,6 +927,51 @@ SWARM_POLICY_LANDING=pr ANCESTOR_RC=1 ISSUE_STATE=closed \
   landing_stage coa '[{"number":7}]' start >/dev/null 2>&1 || true
 check "#2119 pr mode never runs the success-path reconcile (flag unset)" \
   '! grep -qE "PATCH .*/issues/7$" "$CALLS_LOG"'
+# --- #391: the #347 no-own-commits exit must run the SAME reconcile. A shared
+# checkout reset to origin/main between adoption and the land leaves HEAD at the
+# run's base: start_sha..HEAD is empty, the #347 guard returns 0 — and it returned
+# BEFORE the #2119 reconcile, so a ticket close-report closed against the worker
+# branch stayed `closed, success` with its commit on no branch but the worker's.
+s2119_setup
+VERIFY_PP_VIOLATION="" SWARM_POLICY_LANDING=push AHEAD=0 ANCESTOR_RC=1 ISSUE_STATE=closed \
+  landing_stage coa '[{"number":7}]' start >/dev/null 2>&1 || true
+check "#391 a no-own-commits land reopens the close its run left stranded (PATCH /issues/7)" \
+  'grep -qE "PATCH .*/issues/7$" "$CALLS_LOG"'
+check "#391 the no-own-commits reconcile still pushes nothing to main" \
+  '! grep -q "push origin HEAD:main" "$GIT_PUSHES"'
+# nothing stranded (the worker closed nothing): the same exit stays a silent no-op.
+s2119_setup; : > "$EXECUTE_ATTEMPTS_FILE"
+VERIFY_PP_VIOLATION="" SWARM_POLICY_LANDING=push AHEAD=0 ANCESTOR_RC=1 ISSUE_STATE=closed \
+  landing_stage coa '[{"number":7}]' start >/dev/null 2>&1 || true
+check "#391 a no-own-commits land with no closes reopens nothing" \
+  '! grep -qE "PATCH .*/issues/" "$CALLS_LOG"'
+# --- #393: a REBASED land that pushed nothing. The #2119 reconcile runs only for
+# a first-try (SHA-preserving) promote, so a land that went through the rebase
+# ladder was never checked at all. When the checkout is reset under the push
+# (a peer's `reset --hard origin/main` during the minutes-long pre-push gate),
+# git pushes whatever HEAD is by then — nothing — and still exits 0: the run read
+# "completed" and #137 stayed closed with its commit on the worker branch only
+# (2026-11-28). The ladder now records the SHA it meant to push; if that SHA is
+# not on origin/main after a "successful" push, the closes are reopened.
+s2119_setup
+VERIFY_PP_VIOLATION="" SWARM_POLICY_LANDING=push MAIN_PUSH_RC_SEQ="1 0" REBASE_RC=0 ANCESTOR_RC=1 ISSUE_STATE=closed \
+  landing_stage coa '[{"number":7}]' start >/dev/null 2>&1 || true
+check "#393 a rebased land whose push moved nothing reopens the stranded close (PATCH /issues/7)" \
+  'grep -qE "PATCH .*/issues/7$" "$CALLS_LOG"'
+check "#393 the reopen says the rebased promote did not advance main" \
+  'grep -q "rebased promote did not advance main" "$BODIES_LOG"'
+# #403: the rebase-retry ladder's `git fetch origin main` is BOUNDED — it ran
+# through git_net, so a fetch wedged in connect/TLS/credential-helper can no
+# longer hold the slot for the whole run limit (the hang class #401 bounded).
+check "#393/#403 the rebase-retry ladder's fetch origin main goes through git_net (bounded)" \
+  'grep -q "git fetch origin main" "$TIMEOUT_LOG"'
+# the ordinary rebased land: the pushed SHA IS on main -> nothing is reopened,
+# though the worker's ORIGINAL sha (rewritten by the rebase) is on no branch.
+s2119_setup
+VERIFY_PP_VIOLATION="" SWARM_POLICY_LANDING=push MAIN_PUSH_RC_SEQ="1 0" REBASE_RC=0 ANCESTOR_RC=0 ISSUE_STATE=closed \
+  landing_stage coa '[{"number":7}]' start >/dev/null 2>&1 || true
+check "#393 a rebased land that DID reach main reopens nothing" \
+  '! grep -qE "PATCH .*/issues/" "$CALLS_LOG"'
 unset EXECUTE_ATTEMPTS_FILE
 export LABELS_JSON='[{"id":48,"name":"agent-blocked"}]'
 
@@ -844,7 +986,7 @@ export LABELS_JSON='[{"id":48,"name":"agent-blocked"}]'
 # ===========================================================================
 reopen_setup() { # reopen_setup — a fresh attempts file + the ready-for-session/landing-pending labels on the tracker
   reset
-  export LABELS_JSON='[{"id":48,"name":"agent-blocked"},{"id":70,"name":"ready-for-session"},{"id":71,"name":"landing-pending"}]'
+  export LABELS_JSON='[{"id":48,"name":"agent-blocked"},{"id":70,"name":"ready-for-session"},{"id":71,"name":"landing-pending"},{"id":73,"name":"ready-for-human"}]'
   ATTEMPTS="$tmp/attempts.log"
 }
 
@@ -869,6 +1011,40 @@ check "#283 the reconcile echoes the reopened issue" '[ "$out" = "444 reopened" 
 # as a still-unmet dependency).
 check "#382 a reopened stranded close drops landing-pending (DELETE label 71)" \
   'grep -qE "DELETE .*/issues/444/labels/71$" "$CALLS_LOG"'
+# #283/#399 the default (protected-path) reason does NOT relabel ready-for-human —
+# only the rebase-resolved-to-pr reason diverts out of the session lane.
+check "#399 a default-reason stranded close is NOT relabelled ready-for-human" \
+  '! grep -q "\"labels\":\[73\]" "$BODIES_LOG"'
+
+# #399 a rebase-resolved-to-pr land has TWO owners for the same work — the rescue
+# PR and this reopened ticket. The ticket must still reopen (so the work is never
+# lost if the PR is abandoned) but must NOT re-enter a swarm/session lane, or a
+# session rebuilds and lands it on main before the PR is read. Reopen to
+# ready-for-human (id 73), never ready-for-session (70), and link the PR.
+reopen_setup
+printf 'SANDCASTLE_ATTEMPT issue=444 outcome=success commits=deadbee\n' > "$ATTEMPTS"
+out="$(ISSUE_STATE=closed ANCESTOR_RC=1 SWARM_EXIT_REASON=rebase-resolved-to-pr \
+  LANDING_RESCUE_PR_NUMBER=101 LANDING_RESCUE_BRANCH=sandcastle/rescue-x \
+  landing_reopen_stranded_closes "$ATTEMPTS" coa origin/main 2>/dev/null)"
+check "#399 a rebase-resolved-to-pr stranded close still reopens its issue" \
+  'grep -qE "PATCH .*/issues/444$" "$CALLS_LOG" && grep -q "\"state\":\"open\"" "$BODIES_LOG"'
+check "#399 the reopen is relabelled ready-for-human (id 73), never ready-for-session (70)" \
+  'grep -q "\"labels\":\[73\]" "$BODIES_LOG" && ! grep -q "\"labels\":\[70\]" "$BODIES_LOG"'
+check "#399 the reopen comment references the rescue PR number" \
+  'grep -q "rescue PR #101" "$BODIES_LOG"'
+check "#399 the reopen comment points a human at reviewing/merging it, not re-queuing a lane" \
+  'grep -q "ready-for-human" "$BODIES_LOG" && grep -q "closed unmerged, re-queue" "$BODIES_LOG"'
+check "#399 the reconcile still echoes the reopened issue" '[ "$out" = "444 reopened" ]'
+
+# #399 the PR number degrades to the rescue branch name when the number is absent
+# (a best-effort surface — a missing PR reference never aborts the reconcile).
+reopen_setup
+printf 'SANDCASTLE_ATTEMPT issue=444 outcome=success commits=deadbee\n' > "$ATTEMPTS"
+ISSUE_STATE=closed ANCESTOR_RC=1 SWARM_EXIT_REASON=rebase-resolved-to-pr \
+  LANDING_RESCUE_PR_NUMBER='' LANDING_RESCUE_BRANCH=sandcastle/rescue-x \
+  landing_reopen_stranded_closes "$ATTEMPTS" coa origin/main >/dev/null 2>&1
+check "#399 a missing PR number degrades the comment to the rescue branch name" \
+  'grep -q "rescue branch .sandcastle/rescue-x" "$BODIES_LOG" && grep -q "\"labels\":\[73\]" "$BODIES_LOG"'
 
 # --- #366: the reopen drops THIS run's own swarm claim. The run doing the
 # reconcile is the run that posted the claim, and it is over; left behind, the

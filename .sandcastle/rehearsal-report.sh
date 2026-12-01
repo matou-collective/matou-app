@@ -29,6 +29,8 @@ REHEARSAL_REPORT_PROMPT_FILE="${REHEARSAL_REPORT_PROMPT_FILE:-$here/rehearsal-re
 . "$here/swarm-identity.sh"   # FORGEJO_API / REPO_SLUG — this repo's identity (ADR 0180 / #571)
 # shellcheck source=forgejo-lib.sh
 . "$here/forgejo-lib.sh"   # forgejo_* — the tracker adapter (ADR 0180 / #571)
+# shellcheck source=git-net-lib.sh
+. "$here/git-net-lib.sh"   # git_net (#401/#403) — the healer's clone/fetch below run under a HARD wall-clock ceiling so a wedged call cannot hold the drive's slot for the whole run limit
 # shellcheck source=evidence-lib.sh
 . "$here/evidence-lib.sh"   # pick_representative_screenshot (#596)
 # shellcheck source=heal-lib.sh
@@ -279,7 +281,7 @@ drive \`$stamp\` red at \`$leg\` (sig $sig) — self-fixed on the fast lane, com
   fi
   echo "healer: fast lane filed #$num ($sig) — closing it through the close-report gate"
   # Make origin/main current so close-report gate 1's ancestry check sees the push.
-  git -C "$co" fetch -q origin main 2>/dev/null || true
+  git_net -C "$co" fetch -q origin main 2>/dev/null || true
   local envelope; envelope="$(mktemp)"
   fast_lane_build_envelope "$num" "$co" "$summary" "$checks" > "$envelope"
   local closed=0
@@ -330,7 +332,7 @@ try_heal() {
   git_cred_export
   if [ ! -d "$co/.git" ]; then
     mkdir -p "$(dirname "$co")"
-    if ! git clone -q "$(git_cred_strip_url "$REHEARSAL_HEAL_REPO")" "$co" 2>/dev/null; then
+    if ! git_net clone -q "$(git_cred_strip_url "$REHEARSAL_HEAL_REPO")" "$co" 2>/dev/null; then
       echo "healer: clone of $REHEARSAL_HEAL_REPO to $co failed — filing instead"
       return 1
     fi
@@ -341,7 +343,7 @@ try_heal() {
   # the test fixtures' local bare origins (git_cred_strip_url passes them through).
   git -C "$co" remote set-url origin "$(git_cred_strip_url "$(git -C "$co" remote get-url origin 2>/dev/null)")" 2>/dev/null || true
   git_cred_persist -C "$co" 2>/dev/null || true
-  if ! git -C "$co" fetch -q origin 2>/dev/null \
+  if ! git_net -C "$co" fetch -q origin 2>/dev/null \
      || ! git -C "$co" reset -q --hard origin/main 2>/dev/null; then
     echo "healer: could not sync dedicated checkout at $co — filing instead"
     return 1

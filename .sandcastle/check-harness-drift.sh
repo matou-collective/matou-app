@@ -32,6 +32,8 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"       # .sandcastle
 ref_file="$here/FACTORY_REF"
 manifest="$here/FACTORY_MANIFEST"
 : "${FACTORY_REPO:=https://git.matou.nz/Matou/dev-factory.git}"
+# shellcheck source=git-net-lib.sh
+. "$here/git-net-lib.sh"   # git_net (#401/#403) — the factory fetch/clone below is this gate's ONE live network call; route it through a HARD wall-clock ceiling so a wedged fetch cannot hang the pre-push drift gate (self-contained, no side effect beyond defining the function)
 
 # Scrub git's leaked hook environment (#129 / matou-app#232,#233). When this
 # script is reached from git-hooks/pre-push (gate 1, the #932 drift gate) it
@@ -104,14 +106,14 @@ fetch_factory() { # fill a fresh "$work" from FACTORY_REPO@factory_ref; rc 0 on 
   if (
     git init -q "$work" &&
     git -C "$work" remote add origin "$FACTORY_REPO" &&
-    git -C "$work" fetch -q --depth 1 origin "$factory_ref" &&
+    git_net -C "$work" fetch -q --depth 1 origin "$factory_ref" &&
     git -C "$work" checkout -q FETCH_HEAD
   ) 2>/dev/null; then
     return 0
   fi
   # Some servers refuse by-SHA fetch; a full clone is the fallback.
   rm -rf "$work"; work="$(mktemp -d "${TMPDIR:-/tmp}/factory-drift.XXXXXX")"
-  ( git clone -q "$FACTORY_REPO" "$work" && git -C "$work" checkout -q "$factory_ref" ) 2>/dev/null
+  ( git_net clone -q "$FACTORY_REPO" "$work" && git -C "$work" checkout -q "$factory_ref" ) 2>/dev/null
 }
 
 attempt=1; delay="$FACTORY_FETCH_BACKOFF"
@@ -200,7 +202,7 @@ fi
 # tag" (ADR 0180: "a product repo upgrades by bumping the ref"). Best-effort
 # extra fetch (the primary fetch above is shallow-by-SHA and may not carry
 # main); silently skipped if unreachable — this is a bonus note, not a check.
-git -C "$work" fetch -q origin main:refs/remotes/origin/main 2>/dev/null || true
+git_net -C "$work" fetch -q origin main:refs/remotes/origin/main 2>/dev/null || true
 if behind="$(git -C "$work" rev-list --count "$factory_ref"..origin/main 2>/dev/null)" && [ "${behind:-0}" -gt 0 ] 2>/dev/null; then
   echo "check-harness-drift: NOTE — FACTORY_REF is $behind commit(s) behind $FACTORY_REPO main. Bump it when convenient (not a failure)."
 fi
