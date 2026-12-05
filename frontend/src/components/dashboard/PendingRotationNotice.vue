@@ -1,6 +1,9 @@
 <template>
+  <!-- Only a PROMOTION waits (for the invitee's wallet to accept and rotate),
+       so only a promotion is cancellable (#872). A demotion is a single
+       rotation with no between-rounds wait — nothing to surface here. -->
   <div
-    v-if="rotation"
+    v-if="rotation && rotation.kind === 'promote'"
     data-test="pending-rotation-notice"
     class="pending-rotation-notice card"
   >
@@ -9,9 +12,9 @@
       <div class="notice-text">
         <strong class="notice-headline">{{ headline }}</strong>
         <p class="notice-hint">
-          A community key rotation is waiting for the other wallet to accept.
-          Any steward may cancel it until it completes — the group is left
-          unchanged.
+          This promotion is waiting for the other wallet to accept and rotate.
+          Any steward may cancel it before it completes — the member is simply
+          not made a steward.
         </p>
       </div>
       <button
@@ -38,9 +41,7 @@ const headline = computed(() => {
   const r = props.rotation;
   if (!r) return '';
   const who = r.targetName || `${r.targetAid.slice(0, 12)}…`;
-  return r.kind === 'promote'
-    ? `Promotion of ${who} in progress`
-    : `Demotion of ${who} in progress`;
+  return `Promotion of ${who} in progress`;
 });
 </script>
 

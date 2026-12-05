@@ -86,7 +86,7 @@
             <!-- Cancelled promotion (#872): a neutral notice, not an error. -->
             <div v-if="wasCancelled" data-test="role-cancelled-notice" class="mt-4 p-3 bg-secondary border border-border rounded-lg">
               <p class="text-sm text-black/70">
-                Promotion cancelled — {{ memberName }} was not made a steward. No change was applied.
+                Promotion cancelled — {{ memberName }} was not made a steward.
               </p>
             </div>
 
@@ -369,7 +369,11 @@ async function handleConfirm() {
     }
 
     if (!ok) {
-      const cancelled = cancelController.value?.signal.aborted ?? false;
+      // A cancel may come from this modal's own button OR app-wide (the
+      // dashboard PendingRotationNotice calls cancelRotation()): detect both —
+      // the local controller's abort, or the composable's cancellation message.
+      const cancelled = (cancelController.value?.signal.aborted ?? false)
+        || (kind === 'promote' && (adminError.value?.startsWith('Promotion cancelled') ?? false));
       // Mark remaining pending steps: a cancel is not a failure, so its active
       // step reverts to pending rather than painting red.
       for (const step of upgradeSteps) {

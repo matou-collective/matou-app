@@ -1041,13 +1041,16 @@ export function useAdminActions() {
 
     // "A second rotation is refused while one waits" (#872) — a demotion is a
     // group rotation too, so it shares the one in-flight marker with promote.
+    // A demotion is a SINGLE rotation with no between-rounds wait, so there is
+    // nothing to cancel: pendingRotationController stays null (cancelRotation()
+    // is a no-op during a demote) and the dashboard notice offers no cancel.
     if (pendingRotationState.value) {
       error.value = rotationBusyMessage(pendingRotationState.value);
       return false;
     }
-    const controller = new AbortController();
-    pendingRotationController = controller;
-    pendingRotationState.value = { kind: 'demote', targetAid: stewardAid, startedAt: Date.now() };
+    pendingRotationController = null;
+    const demoteMarker: PendingRotation = { kind: 'demote', targetAid: stewardAid, startedAt: Date.now() };
+    pendingRotationState.value = demoteMarker;
 
     isProcessing.value = true;
     processingStep.value = 'Preparing...';
@@ -1112,10 +1115,12 @@ export function useAdminActions() {
     } finally {
       isProcessing.value = false;
       processingStep.value = '';
-      if (pendingRotationController === controller) {
-        pendingRotationController = null;
-        pendingRotationState.value = null;
-      }
+      // Only one rotation runs at a time (the concurrency guard refuses a
+      // second), so this demotion owns the marker — clear it. (A ref wraps its
+      // object value in a reactive proxy, so an identity check against the raw
+      // marker would never match; an unconditional clear is both correct and
+      // simpler here.)
+      pendingRotationState.value = null;
     }
   }
 

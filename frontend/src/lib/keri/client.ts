@@ -2597,16 +2597,18 @@ export class KERIClient {
       console.log(`[KERIClient] removeMemberFromOrgMultisig: ${demotedAidPrefix.slice(0, 12)}... is not a signer of "${groupName}"; nothing to rotate`);
       return;
     }
-    if (demoted.aid === masterBefore.prefix) {
-      throw new Error('A steward cannot demote themselves — ask another steward.');
-    }
+    // The 1-of-1 floor BEFORE the self-check: a sole signer is necessarily the
+    // acting steward (signersBefore[0] === master, enforced above), so a
+    // single-signer group means "you are the last steward". Give that reason,
+    // not the self-demotion one.
     if (signersBefore.length <= 1) {
-      // The demoted steward IS the only signer — removing it would leave the
-      // group un-administrable. The last steward is refused outright.
       throw new Error(
         `Group "${groupName}" has a single steward — a demotion would leave it with no signer. ` +
         'Promote a second steward first (the solo-steward nudge).',
       );
+    }
+    if (demoted.aid === masterBefore.prefix) {
+      throw new Error('A steward cannot demote themselves — ask another steward.');
     }
 
     // Everyone who stays, admin first; the demoted steward is simply absent.
