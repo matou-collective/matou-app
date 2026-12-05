@@ -40,6 +40,23 @@ export const CHALLENGE_PATH = '/steward/challenge';
 export const ACCEPT_PATH = '/directory/accept';
 
 /**
+ * The roster-state route, relative to `api_url` — where a member's `active` /
+ * `suspended` / `removed` roster state is written (spec §4.2, §6; ADR 0311
+ * d.11). The gateway's doors are what enforce a suspension, so this write is
+ * the point of a suspend/re-admit/remove, not a best-effort extra. Idempotent:
+ * writing a state the roster already holds converges, so a retried act finishes
+ * the pair rather than half-doing it.
+ */
+export const ROSTER_STATE_PATH = '/directory/roster/state';
+
+/**
+ * A member's roster standing the app writes through the door (DDR 0312 d.8):
+ * `active` (a live member / re-admitted), `suspended` (doors closed, held
+ * credentials dormant) or `removed` (dropped from the directory's list).
+ */
+export type RosterState = 'active' | 'suspended' | 'removed';
+
+/**
  * The door-bound signing prefix (spec §4; sibling of `idss-idp:` for sign-in and
  * `idss-panel-signout:` for the panel take-back, ADR 0236 §5). It binds the
  * bytes to THIS act so a signature harvested at one door can never be replayed
