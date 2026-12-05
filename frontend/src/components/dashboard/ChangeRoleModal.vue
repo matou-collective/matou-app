@@ -122,7 +122,7 @@
               @click="handleCancel"
               class="flex-1 px-4 py-2.5 text-sm rounded-lg border border-destructive/40 text-destructive hover:bg-destructive/10 transition-colors"
             >
-              Cancel promotion
+              {{ isDemotion ? 'Cancel demotion' : 'Cancel promotion' }}
             </button>
             <button
               v-if="upgradeStarted && !isUpdating"
@@ -162,7 +162,7 @@ const emit = defineEmits<{
   (e: 'role-updated', role: string): void;
 }>();
 
-const { upgradeMemberToSteward, demoteSteward, reissueMembershipCredential, error: adminError } = useAdminActions();
+const { upgradeMemberToSteward, demoteSteward, cancelRotation, reissueMembershipCredential, error: adminError } = useAdminActions();
 
 const rolePolicyStore = useRolePolicyStore();
 void rolePolicyStore.load();
@@ -327,11 +327,20 @@ watch(() => props.show, (isOpen) => {
   }
 });
 
+// The cancel window is the long between-wallets wait: the 'wait' step for a
+// promotion, the 'demote' (reverse-rotation / co-signer wait) step for a
+// demotion (#872).
 const canCancel = computed(
-  () => upgradeStarted.value && isUpdating.value && upgradeSteps.some(s => s.id === 'wait' && s.status === 'active'),
+  () => upgradeStarted.value && isUpdating.value
+    && upgradeSteps.some(s => (s.id === 'wait' || s.id === 'demote') && s.status === 'active'),
 );
 
 function handleCancel() {
+  // Cancel app-wide: the shared controller is the one threaded into both the
+  // promotion wait and the demotion's co-signer waits, so this works whether
+  // or not the modal holds its own controller (a demote routes through the
+  // composable's controller, not the modal's).
+  cancelRotation();
   cancelController.value?.abort();
 }
 
