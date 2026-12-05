@@ -17,7 +17,7 @@ import { buildOobiCandidates } from 'src/lib/registrationResolve';
 import { BACKEND_URL, createOrUpdateProfile, getProfileById, grantStewardAdmin, initMemberProfiles, sendRegistrationApprovedNotification, removeMember as removeMemberAPI } from 'src/lib/api/client';
 import { resolveIssuingRegistry, resolveOrgRegistryId } from 'src/lib/keri/registry';
 import { pushHistoryWhenSigner } from 'src/lib/keri/steward/promotionHistory';
-import { findActiveIssuedCredentialSaid } from 'src/lib/keri/notifications';
+import { findActiveIssuedCredentialSaid, isCredentialRevoked, type WalletCredential } from 'src/lib/keri/notifications';
 import { secureStorage } from 'src/lib/secureStorage';
 import { NotJoined, DoorRefused, userFacingMessage } from 'src/lib/keri/steward/errors';
 import { openDoor, ACCEPT_PATH, ROSTER_STATE_PATH, type RosterState } from 'src/lib/keri/steward/door';
@@ -283,22 +283,22 @@ export function useAdminActions() {
   }
 
   /**
-   * The SAID of the member's live Membership credential, found by schema +
-   * subject AID (the same lookup the remove/re-issue paths use). `undefined`
-   * when the member holds none — a suspend of a member whose Membership is
-   * already revoked just writes the roster state.
+   * The SAID of the member's LIVE (non-revoked) Membership credential, or
+   * `null` when they hold none. Uses the server-filtered, revocation-aware
+   * lookup (`findActiveIssuedCredentialSaid`) rather than an unfiltered
+   * `credentials().list()` — signify-ts caps an unfiltered list at 25 rows, so
+   * on an org agent that has issued more than that the membership would fall
+   * off the page, and the unfiltered list also returns revoked entries that a
+   * re-revoke would reject at the TEL. A suspend / remove of a member whose
+   * Membership is ALREADY revoked therefore finds nothing live and simply skips
+   * the revoke (the act converges rather than failing on a second rev).
    */
-  async function findMembershipCredentialSaid(
+  async function findLiveMembershipSaid(
     client: NonNullable<ReturnType<typeof keriClient.getSignifyClient>>,
     memberAid: string,
-  ): Promise<string | undefined> {
+  ): Promise<string | null> {
     const membershipSchema = await resolveMembershipSchema();
-    const creds = await client.credentials().list();
-    const cred = creds.find(
-      (c: { sad: { s: string; a?: { i?: string } } }) =>
-        c.sad.s === membershipSchema && c.sad.a?.i === memberAid,
-    ) as { sad: { d: string } } | undefined;
-    return cred?.sad.d;
+    return findActiveIssuedCredentialSaid(client, membershipSchema, memberAid);
   }
 
   /**
@@ -364,11 +364,13 @@ export function useAdminActions() {
       // 2. Revoke the Membership credential — held credentials go dormant.
       onStep?.('Revoking membership credential...');
       const orgAidPrefix = await getOrgAidName();
-      const said = await findMembershipCredentialSaid(client, memberAid);
+      const said = await findLiveMembershipSaid(client, memberAid);
       if (said) {
         await keriClient.revokeCredential(orgAidPrefix, said);
         console.log('[AdminActions] Membership credential revoked on suspend:', said);
       } else {
+        // Already revoked (a repeat suspend) or never issued — nothing to
+        // revoke; the roster write above is the whole act. Converges on retry.
         console.warn('[AdminActions] No live membership credential to revoke on suspend');
       }
 
@@ -927,14 +929,26 @@ export function useAdminActions() {
     if (configResult.status !== 'configured') throw new Error('Org config not available');
     if (!configResult.config.registry?.id) throw new Error('Registry not found in org config');
     const membershipSchema = await resolveMembershipSchema();
-    const creds = await client.credentials().list();
-    const oldCred = creds.find(
-      (c: { sad: { s: string; a?: { i?: string } } }) =>
-        c.sad.s === membershipSchema && c.sad.a?.i === memberAid,
-    ) as { sad: { d: string; s: string; a?: Record<string, unknown> } } | undefined;
-    if (oldCred) {
-      await keriClient.revokeCredential(orgAid!.prefix, oldCred.sad.d);
-      console.log('[AdminActions] Old credential revoked:', oldCred.sad.d);
+    // Server-filtered on (issuee, schema) so the lookup survives an org agent
+    // holding more than signify-ts's 25-row unfiltered cap, and revocation-aware
+    // so an ALREADY-revoked credential (e.g. the member was suspended and this
+    // is the re-admit re-issue) is never re-revoked — a second `rev` is rejected
+    // at the TEL and would strand the act.
+    const creds = (await client.credentials().list({
+      filter: { '-a-i': memberAid, '-s': membershipSchema },
+      limit: 100,
+    })) as Array<{ sad: { d: string; s: string; a?: Record<string, unknown> }; status?: { et?: string; s?: string } }>;
+    const isMatch = (c: { sad: { s: string; a?: Record<string, unknown> } }) =>
+      c.sad.s === membershipSchema && (c.sad.a?.i as string) === memberAid;
+    const liveCred = creds.find((c) => isMatch(c) && !isCredentialRevoked(c as unknown as WalletCredential));
+    // Carry prior attributes from a live credential if there is one, else from
+    // the (revoked) prior credential — the member's name/email must survive.
+    const oldCred = liveCred ?? creds.find(isMatch);
+    if (liveCred) {
+      await keriClient.revokeCredential(orgAid!.prefix, liveCred.sad.d);
+      console.log('[AdminActions] Old credential revoked:', liveCred.sad.d);
+    } else if (oldCred) {
+      console.log('[AdminActions] Existing membership already revoked — issuing fresh without re-revoke');
     } else {
       console.warn('[AdminActions] No existing membership credential found to revoke');
     }
@@ -1442,7 +1456,9 @@ export function useAdminActions() {
   /**
    * Remove a member: revoke their membership credential and soft-delete their profiles.
    * @param memberAid - The member's AID prefix
-   * @param credentialSaid - The member's credential SAID (optional; will search if omitted)
+   * @param credentialSaid - A hint at the member's credential SAID; the live
+   *   credential is resolved authoritatively from the agent, so this may be a
+   *   'pending' placeholder or an already-revoked SAID (a suspended member).
    * @param reason - Optional removal reason
    * @param onStep - Optional progress callback
    * @returns Success status
@@ -1469,32 +1485,26 @@ export function useAdminActions() {
       onStep?.('Resolving org identity...');
       const orgAidPrefix = await getOrgAidName();
 
-      // --- Step 2: Find and revoke the credential ---
+      // --- Step 2: Revoke the member's LIVE membership credential ---
+      // Resolved authoritatively from the agent (server-filtered on (issuee,
+      // schema), revocation-aware). The passed `credentialSaid` is only a hint:
+      // it can be a 'pending' placeholder (which a raw KERIA revoke turns into a
+      // GET /credentials/pending → 500), or — when the member was SUSPENDED
+      // first — point at an already-revoked credential. A second `rev` on a
+      // revoked credential is rejected at the TEL and would strand the removal
+      // before the soft-delete and the `removed` roster write. So revoke only a
+      // credential that is actually live, and skip cleanly when there is none.
       onStep?.('Revoking credential...');
-      let saidToRevoke = credentialSaid;
-
-      // A member's profile can carry a "pending" placeholder (written during
-      // approval, before the real SAID is issued/synced). Passing that to KERIA
-      // revoke triggers GET /credentials/pending → 500, so treat any non-SAID
-      // value as "unknown" and look the credential up by schema + subject AID.
-      if (!isLikelyCredentialSaid(saidToRevoke)) {
-        // Search for the member's credential by schema + subject AID
-        const membershipSchema = await resolveMembershipSchema();
-        const creds = await client.credentials().list();
-        const memberCred = creds.find(
-          (c: { sad: { s: string; a?: { i?: string } } }) =>
-            c.sad.s === membershipSchema && c.sad.a?.i === memberAid
+      const saidToRevoke = await findLiveMembershipSaid(client, memberAid);
+      if (saidToRevoke) {
+        await keriClient.revokeCredential(orgAidPrefix, saidToRevoke);
+        console.log('[AdminActions] Credential revoked:', saidToRevoke);
+      } else {
+        const hint = isLikelyCredentialSaid(credentialSaid) ? credentialSaid : 'placeholder';
+        console.log(
+          `[AdminActions] No live membership to revoke for ${memberAid} (hint: ${hint}) — already revoked or none; proceeding to soft-delete + roster`,
         );
-        if (memberCred) {
-          saidToRevoke = memberCred.sad.d;
-          console.log('[AdminActions] Found credential to revoke:', saidToRevoke);
-        } else {
-          throw new Error(`No membership credential found for member ${memberAid}. Cannot remove without revoking credential.`);
-        }
       }
-
-      await keriClient.revokeCredential(orgAidPrefix, saidToRevoke);
-      console.log('[AdminActions] Credential revoked:', saidToRevoke);
 
       // --- Step 3: Soft-delete profiles on the backend ---
       onStep?.('Removing member profiles...');
