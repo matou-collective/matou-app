@@ -22,6 +22,7 @@ import {
   type StewardDoorDeps,
 } from 'src/lib/keri/steward/door';
 import { DoorRefused, DoorUnreachable, userFacingMessage } from 'src/lib/keri/steward/errors';
+import { KERIClient } from 'src/lib/keri/client';
 
 const API_URL = 'https://whakatohea.idss.nz/api/v1/idip';
 const DOOR = `${API_URL}/steward`;
@@ -170,5 +171,56 @@ describe('openDoor', () => {
     });
     const handle = await openDoor(deps(fetchImpl as unknown as typeof fetch, signer.sign));
     await expect(handle.post(ACCEPT_PATH, {})).rejects.toBeInstanceOf(DoorUnreachable);
+  });
+});
+
+/**
+ * The group-AID signing path the door wires up (reviewer gate, PR #874 round 1).
+ * A group AID signs with its member key resolved via identifiers().get() — the
+ * FULL HabState carries the `group` keeper block manager.get() needs. A
+ * list() summary carries no `group` block, so the personal-AID getSigner (which
+ * reads from list()) throws 'No algo specified' and could never sign for a
+ * group AID. These tests pin that distinction so the defect cannot return green.
+ */
+describe('KERIClient.signGroupMemberChallenge', () => {
+  const GROUP = 'EGROUPaid0000000000000000000000000000000000';
+
+  function clientWith(hab: Record<string, unknown>, signImpl: (...a: unknown[]) => unknown) {
+    const kc = new KERIClient();
+    const get = vi.fn(async () => hab);
+    const managerGet = vi.fn((h: Record<string, unknown>) => {
+      // Mirror signify's IdentifierManagerFactory.get: no algo block → throw.
+      if (!h.group && !h.salty && !h.randy && !h.extern) throw new Error('No algo specified');
+      return { sign: signImpl };
+    });
+    const stub = {
+      state: vi.fn(async () => ({})),
+      identifiers: () => ({
+        get,
+        list: vi.fn(async () => ({ aids: [{ name: hab.name, prefix: hab.prefix }] })),
+      }),
+      manager: { get: managerGet },
+    };
+    (kc as unknown as { client: unknown }).client = stub;
+    (kc as unknown as { connected: boolean }).connected = true;
+    return { kc, get, managerGet };
+  }
+
+  it('resolves the full group hab via identifiers().get and signs non-indexed', async () => {
+    const groupHab = { name: 'matou', prefix: GROUP, group: { mhab: {} } };
+    const sign = vi.fn(async (_bytes: unknown, indexed?: boolean) => {
+      expect(indexed).toBe(false); // Cigar, the shape the other doors post
+      return [{ qb64: '0BGroupMemberSig' }];
+    });
+    const { kc, get } = clientWith(groupHab, sign as unknown as (...a: unknown[]) => unknown);
+    const sig = await kc.signGroupMemberChallenge(GROUP, `idss-steward:door:${GROUP}:n1`);
+    expect(sig).toBe('0BGroupMemberSig');
+    expect(get).toHaveBeenCalledWith(GROUP);
+  });
+
+  it('a list() summary hab (no group keeper block) throws — why getSigner cannot sign a group AID', async () => {
+    const listSummary = { name: 'matou', prefix: GROUP }; // the shape list() returns
+    const { kc } = clientWith(listSummary, vi.fn());
+    await expect(kc.signGroupMemberChallenge(GROUP, 'm')).rejects.toThrow(/No algo specified/);
   });
 });

@@ -20,7 +20,6 @@ import { pushHistoryWhenSigner } from 'src/lib/keri/steward/promotionHistory';
 import { findActiveIssuedCredentialSaid } from 'src/lib/keri/notifications';
 import { secureStorage } from 'src/lib/secureStorage';
 import { NotJoined, DoorRefused, userFacingMessage } from 'src/lib/keri/steward/errors';
-import { getSigner } from 'src/lib/signin/signer';
 import { openDoor, ACCEPT_PATH } from 'src/lib/keri/steward/door';
 
 // Membership credential schema — the coa-shared Mātou fallback. An IDSS
@@ -225,11 +224,13 @@ export function useAdminActions() {
 
     try {
       const orgAid = await getOrgAidName();
-      const signer = await getSigner(orgAid);
       const door = await openDoor({
         apiUrl: descriptor.api_url ?? '',
         aid: orgAid,
-        sign: (message: string) => signer.sign(message),
+        // The group AID signs with its CURRENT member key, resolved via
+        // identifiers().get() (a list() summary has no `group` keeper block, so
+        // the personal-AID getSigner cannot sign for a group AID).
+        sign: (message: string) => keriClient.signGroupMemberChallenge(orgAid, message),
       });
       const bytes = await keriClient.exportCredential(credentialSaid);
       await door.post(ACCEPT_PATH, { said: credentialSaid, credential: bytes });
@@ -332,6 +333,11 @@ export function useAdminActions() {
           console.log(
             `[AdminActions] Membership credential ${existingCredentialSaid.slice(0, 12)}... already issued to ${registration.applicantAid.slice(0, 12)}... and profiles approved — treating as approved on another device`,
           );
+          // Re-push to the directory even on the already-approved no-op: if the
+          // device that issued failed its push, this is the "retried on the next
+          // steward action" path (ADR 0311 d.7). Idempotent on SAID, so a
+          // credential the directory already holds is a no-op on the gateway.
+          await pushIssuedCredential(existingCredentialSaid);
           await markAllApplicantNotificationsRead(registration.applicantAid);
           Notify.create({
             type: 'info',
