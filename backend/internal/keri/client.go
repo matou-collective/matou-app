@@ -190,13 +190,27 @@ func ValidRoles() []string {
 const (
 	IDSSRoleOperator = "operator"
 	IDSSRoleMember   = "member"
+	// IDSSRoleAdministrator is the built-in Administrator credential's fixed slug
+	// (idss#1948, ADR 0311 §3.4). It replaces the legacy operator role on an IDSS
+	// backend and canonicalises to Founding Member, same as operator. Mirrors
+	// contributions.KERIRoleAdministrator (kept local to avoid an import cycle).
+	IDSSRoleAdministrator = "administrator"
 )
 
 // CanonicalRole maps an IDSS membership role onto its builtin role; any other
 // role is returned unchanged.
 func CanonicalRole(role string) string {
 	switch role {
-	case IDSSRoleOperator:
+	case IDSSRoleOperator, IDSSRoleAdministrator:
+		// "operator" is the IDSS steward's legacy Membership role; "administrator"
+		// is the built-in Administrator credential's fixed slug that replaces it
+		// (idss#1948, ADR 0311 §3.4). Holding Administrator IS being matou-app's
+		// Founding Member, so the frontend syncs a held Administrator as role
+		// "administrator" (walletCredential.syncRoleForCredential) and the sync
+		// endpoint must accept it — otherwise ValidateCredential rejects it and
+		// the credential never reaches CredentialRoleLookup. It canonicalises to
+		// Founding Member exactly as the legacy operator role does, matching
+		// contributions.MapKERIRole("administrator").
 		return "Founding Member"
 	case IDSSRoleMember:
 		return "Member"

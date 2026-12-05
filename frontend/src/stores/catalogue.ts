@@ -35,9 +35,14 @@ export const useCatalogueStore = defineStore('catalogue', {
   },
 
   actions: {
-    /** Load the catalogue from the descriptor (respecting the config cache). */
-    async load(): Promise<void> {
-      if (this.loading) return;
+    /**
+     * Load the catalogue from the descriptor (respecting the config cache).
+     * De-dupes concurrent first loads via the `loading` guard; pass `force` (as
+     * {@link refresh} does) to re-read even while a load is in flight, so a
+     * refresh is never silently dropped.
+     */
+    async load(force = false): Promise<void> {
+      if (this.loading && !force) return;
       this.loading = true;
       this.error = null;
       try {
@@ -53,12 +58,12 @@ export const useCatalogueStore = defineStore('catalogue', {
     /**
      * Force a fresh read of the descriptor so a catalogue change the gateway has
      * republished is reflected (acceptance #1). Clears the config cache first,
-     * then reloads from the next uncached fetch.
+     * then reloads from the next uncached fetch — even if a load is in flight.
      */
     async refresh(): Promise<void> {
       await clearClientConfigCache();
       this.loaded = false;
-      await this.load();
+      await this.load(true);
     },
   },
 });
