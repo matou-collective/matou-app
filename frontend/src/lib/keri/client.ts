@@ -2586,22 +2586,27 @@ export class KERIClient {
         'smids[0] is the founding admin by convention, so rotating from here is not safe.',
       );
     }
-    if (signersBefore.length <= 1) {
-      throw new Error(
-        `Group "${groupName}" has a single steward — a demotion would leave it with no signer. ` +
-        'Promote a second steward first (the solo-steward nudge).',
-      );
-    }
+    // Is the target even a signer? Check this BEFORE the 1-of-1 floor so a
+    // holder of a stale steward-role credential who never (or no longer) signs
+    // can still be demoted: the reverse rotation is a no-op (idempotent — also
+    // the resume path after an interrupted demotion whose rotation landed but
+    // whose credential step did not), and the caller goes on to revert the
+    // credential. Only an ACTUAL sole signer trips the floor.
     const demoted = signersBefore.find((s) => s.aid === demotedAidPrefix);
     if (!demoted) {
-      // Already not a signer — the reverse rotation is a no-op. Idempotent so a
-      // retry after an interrupted demotion (rotation landed, credential step
-      // did not) converges instead of throwing.
-      console.log(`[KERIClient] removeMemberFromOrgMultisig: ${demotedAidPrefix.slice(0, 12)}... already not a signer of "${groupName}"; nothing to rotate`);
+      console.log(`[KERIClient] removeMemberFromOrgMultisig: ${demotedAidPrefix.slice(0, 12)}... is not a signer of "${groupName}"; nothing to rotate`);
       return;
     }
     if (demoted.aid === masterBefore.prefix) {
       throw new Error('A steward cannot demote themselves — ask another steward.');
+    }
+    if (signersBefore.length <= 1) {
+      // The demoted steward IS the only signer — removing it would leave the
+      // group un-administrable. The last steward is refused outright.
+      throw new Error(
+        `Group "${groupName}" has a single steward — a demotion would leave it with no signer. ` +
+        'Promote a second steward first (the solo-steward nudge).',
+      );
     }
 
     // Everyone who stays, admin first; the demoted steward is simply absent.

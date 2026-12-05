@@ -149,6 +149,7 @@ describe('cancel a pending promotion (#872)', () => {
     issueCredential.mockClear();
     keriClientMock.addMemberRound1.mockClear();
     keriClientMock.addMemberRound2.mockClear();
+    keriClientMock.waitForMemberRotation.mockReset().mockResolvedValue(undefined);
   });
 
   it('stops before round 2 when the between-rounds wait is cancelled', async () => {
@@ -164,5 +165,68 @@ describe('cancel a pending promotion (#872)', () => {
     expect(issueCredential).not.toHaveBeenCalled();
     // Reported as a cancellation, not a hard failure.
     expect(actions.error.value).toContain('cancelled');
+    // The marker is cleared so a later rotation can start.
+    expect(actions.pendingRotation.value).toBeNull();
+  });
+
+  it('any surface can cancel the in-flight rotation via cancelRotation()', async () => {
+    // A hanging wait that resolves only when its signal aborts — the shape of
+    // the real waitForMemberRotation, which throws RotationCancelled on abort.
+    keriClientMock.waitForMemberRotation.mockImplementationOnce(
+      (_aid: string, _sn: string, opts: { signal?: AbortSignal }) =>
+        new Promise((_resolve, reject) => {
+          const fail = () => reject(new RotationCancelled());
+          if (opts.signal?.aborted) fail();
+          else opts.signal?.addEventListener('abort', fail, { once: true });
+        }),
+    );
+    const actions = useAdminActions();
+    const promise = actions.upgradeMemberToSteward('DMEMBER', 'Founding Member');
+    // The pending marker is visible to every surface while it waits.
+    await vi.waitFor(() => expect(keriClientMock.waitForMemberRotation).toHaveBeenCalled());
+    expect(actions.pendingRotation.value).toMatchObject({ kind: 'promote', targetAid: 'DMEMBER' });
+    // A different surface (another useAdminActions() instance) cancels it.
+    expect(useAdminActions().cancelRotation()).toBe(true);
+    expect(await promise).toBe(false);
+    expect(keriClientMock.addMemberRound2).not.toHaveBeenCalled();
+    expect(actions.pendingRotation.value).toBeNull();
+  });
+});
+
+describe('a second rotation is refused while one waits (#872)', () => {
+  beforeEach(() => {
+    wallet.length = 0;
+    issueCredential.mockClear();
+    keriClientMock.addMemberRound1.mockClear();
+    keriClientMock.addMemberRound2.mockClear();
+    keriClientMock.removeMemberFromOrgMultisig.mockClear();
+    keriClientMock.waitForMemberRotation.mockReset().mockResolvedValue(undefined);
+  });
+
+  it('refuses a concurrent demotion while a promotion holds the group', async () => {
+    const actions = useAdminActions();
+    // Start a promotion and let it reach the between-rounds wait (hang there
+    // until cancelled, the shape of the real wait).
+    keriClientMock.waitForMemberRotation.mockImplementationOnce(
+      (_aid: string, _sn: string, opts: { signal?: AbortSignal }) =>
+        new Promise((_resolve, reject) => {
+          const fail = () => reject(new RotationCancelled());
+          if (opts.signal?.aborted) fail();
+          else opts.signal?.addEventListener('abort', fail, { once: true });
+        }),
+    );
+    const first = actions.upgradeMemberToSteward('DMEMBER', 'Founding Member');
+    await vi.waitFor(() => expect(keriClientMock.waitForMemberRotation).toHaveBeenCalled());
+    expect(actions.pendingRotation.value).toMatchObject({ kind: 'promote' });
+
+    // A second rotation (a demotion, even of a different member) is refused.
+    const second = await actions.demoteSteward('DOTHER', 'Member');
+    expect(second).toBe(false);
+    expect(actions.error.value).toContain('already in progress');
+    expect(keriClientMock.removeMemberFromOrgMultisig).not.toHaveBeenCalled();
+
+    // Clean up: cancel the first so the hanging wait resolves.
+    actions.cancelRotation();
+    await first.catch(() => {});
   });
 });

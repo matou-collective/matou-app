@@ -144,6 +144,11 @@
             :org-aid="orgGroupAid"
             @invite="showInviteModal = true"
           />
+          <PendingRotationNotice
+            v-if="isSteward"
+            :rotation="pendingRotation"
+            @cancel="cancelRotation"
+          />
           <div
             v-if="isSteward && (pollingError || unreachableApplicants.length > 0 || expiredRegistrations.length > 0)"
             class="card registration-alert"
@@ -282,6 +287,7 @@ import { buildHeaderStats } from 'src/pages/dashboardHeaderStats';
 import { useOrgWitnessState } from 'src/composables/useOrgWitnessState';
 import WitnessAdoptionBanner from 'src/components/dashboard/WitnessAdoptionBanner.vue';
 import SoloStewardNudge from 'src/components/dashboard/SoloStewardNudge.vue';
+import PendingRotationNotice from 'src/components/dashboard/PendingRotationNotice.vue';
 import StewardInboxNotice, { type AffectedMember } from 'src/components/dashboard/StewardInboxNotice.vue';
 import { useKERINotificationService } from 'src/composables/useKERINotificationService';
 import { fetchOrgConfig } from 'src/api/config';
@@ -343,6 +349,8 @@ const {
   removeMember,
   clearError,
   runAdoptWitnesses,
+  pendingRotation,
+  cancelRotation,
 } = useAdminActions();
 
 const {

@@ -2,7 +2,7 @@
  * Composable for admin actions on registrations
  * Provides approve, decline, and message functionality
  */
-import { ref } from 'vue';
+import { ref, readonly } from 'vue';
 import { Notify } from 'quasar';
 import { useKERIClient } from 'src/lib/keri/client';
 import { isLikelyCredentialSaid } from 'src/lib/keri/said';
@@ -24,6 +24,46 @@ import { NotJoined, RotationCancelled, userFacingMessage } from 'src/lib/keri/st
 // Membership credential schema — the coa-shared Mātou fallback. An IDSS
 // community names its OWN Membership schema in the descriptor; every issuance
 // and member lookup below resolves it via resolveMembershipSchema (#615).
+/**
+ * App-wide pending-rotation state (idss ADR 0311 d.13, #872). A rotation
+ * (promote or demote) holds the org group AID between its rounds; this marker
+ * is module-scoped so EVERY useAdminActions() caller in the app shares it —
+ * which is what makes the two issue clauses real:
+ *
+ *   - "a second rotation is refused while one waits" — upgrade/demote refuse to
+ *     start while `pendingRotation` is set, so two surfaces (or two modals)
+ *     can't both pre-rotate the admin key and fork the group;
+ *   - "any steward may cancel a pending rotation" — any surface in the app can
+ *     call `cancelRotation()` to abort the shared controller, not only the
+ *     modal session that started it (the dashboard draws a cancel notice).
+ *
+ * Cross-DEVICE visibility (a different steward's wallet) is the steward door's
+ * shared roster (#867); without it there is no shared rotation state across
+ * wallets, so this coordinates within the one app the rotation runs in.
+ */
+export interface PendingRotation {
+  kind: 'promote' | 'demote';
+  targetAid: string;
+  targetName?: string;
+  startedAt: number;
+}
+const pendingRotationState = ref<PendingRotation | null>(null);
+let pendingRotationController: AbortController | null = null;
+
+/** Abort the in-flight rotation's between-rounds wait. Returns false if none. */
+function cancelRotation(): boolean {
+  if (!pendingRotationController) return false;
+  pendingRotationController.abort();
+  return true;
+}
+
+/** Why a new rotation is refused while one is already in flight. */
+function rotationBusyMessage(p: PendingRotation): string {
+  const who = p.targetName || `${p.targetAid.slice(0, 12)}…`;
+  const act = p.kind === 'promote' ? 'promotion' : 'demotion';
+  return `A ${act} of ${who} is already in progress — cancel it or wait for it to finish before starting another.`;
+}
+
 export const MEMBERSHIP_SCHEMA_SAID = 'ECg6npd1vQ5mEnoLrsK7DG72gHJXklSa61Ybh559wZOI';
 export const ENDORSEMENT_SCHEMA_SAID = 'EIefouRuIuoi9ZtnW3BOCSVeXQSt8k3uJLvmYHfvNPOE';
 export const EVENT_ATTENDANCE_SCHEMA_SAID = 'ELhtmIAF5uZp40VJ08P7LJ_A4JH53ybWdvkSA3L-Sw2J';
@@ -756,6 +796,24 @@ export function useAdminActions() {
       return false;
     }
 
+    // "A second rotation is refused while one waits" (#872): refuse to start a
+    // promotion while any rotation holds the group between rounds.
+    if (pendingRotationState.value) {
+      error.value = rotationBusyMessage(pendingRotationState.value);
+      return false;
+    }
+
+    // The shared controller every surface can cancel (#872). An opts.signal
+    // from the originating modal is linked in so its own Cancel button still
+    // works alongside the app-wide cancelRotation().
+    const controller = new AbortController();
+    pendingRotationController = controller;
+    if (opts.signal) {
+      if (opts.signal.aborted) controller.abort();
+      else opts.signal.addEventListener('abort', () => controller.abort(), { once: true });
+    }
+    pendingRotationState.value = { kind: 'promote', targetAid: stewardAid, startedAt: Date.now() };
+
     isProcessing.value = true;
     processingStep.value = 'Preparing...';
     error.value = null;
@@ -879,8 +937,10 @@ export function useAdminActions() {
         onStep?.('Waiting for steward to accept...');
         // The between-rounds wait is the cancel window (#872): aborting here
         // throws RotationCancelled, so round 2 never commits and the group is
-        // left at its pre-round-2 key state.
-        await keriClient.waitForMemberRotation(stewardAid, expectedStewardSn, { timeoutMs: 5 * 60_000, signal: opts.signal });
+        // left at its pre-round-2 key state. The signal is the app-wide shared
+        // controller, so any steward surface — not only the originating modal —
+        // can cancel via cancelRotation().
+        await keriClient.waitForMemberRotation(stewardAid, expectedStewardSn, { timeoutMs: 5 * 60_000, signal: controller.signal });
 
         // --- Step 2c: Round 2 — admin pre-rotates again, member becomes signer ---
         processingStep.value = 'Promoting steward to signer (round 2)...';
@@ -937,6 +997,10 @@ export function useAdminActions() {
     } finally {
       isProcessing.value = false;
       processingStep.value = '';
+      if (pendingRotationController === controller) {
+        pendingRotationController = null;
+        pendingRotationState.value = null;
+      }
     }
   }
 
@@ -974,6 +1038,16 @@ export function useAdminActions() {
       console.error('[AdminActions] No SignifyClient for steward demotion');
       return false;
     }
+
+    // "A second rotation is refused while one waits" (#872) — a demotion is a
+    // group rotation too, so it shares the one in-flight marker with promote.
+    if (pendingRotationState.value) {
+      error.value = rotationBusyMessage(pendingRotationState.value);
+      return false;
+    }
+    const controller = new AbortController();
+    pendingRotationController = controller;
+    pendingRotationState.value = { kind: 'demote', targetAid: stewardAid, startedAt: Date.now() };
 
     isProcessing.value = true;
     processingStep.value = 'Preparing...';
@@ -1038,6 +1112,10 @@ export function useAdminActions() {
     } finally {
       isProcessing.value = false;
       processingStep.value = '';
+      if (pendingRotationController === controller) {
+        pendingRotationController = null;
+        pendingRotationState.value = null;
+      }
     }
   }
 
@@ -1391,6 +1469,9 @@ export function useAdminActions() {
     addStewardToOrgMultisig,
     upgradeMemberToSteward,
     demoteSteward,
+    // #872: app-wide pending-rotation state + cancel, shared across surfaces.
+    pendingRotation: readonly(pendingRotationState),
+    cancelRotation,
     reissueMembershipCredential,
     runAdoptWitnesses,
     declineRegistration,
