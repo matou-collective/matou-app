@@ -83,12 +83,10 @@
               </div>
             </div>
 
-            <!-- Cancelled rotation (#872): a neutral notice, not an error. -->
+            <!-- Cancelled promotion (#872): a neutral notice, not an error. -->
             <div v-if="wasCancelled" data-test="role-cancelled-notice" class="mt-4 p-3 bg-secondary border border-border rounded-lg">
               <p class="text-sm text-black/70">
-                {{ isDemotion
-                  ? `Demotion cancelled — ${memberName} is still a steward.`
-                  : `Promotion cancelled — ${memberName} was not made a steward.` }}
+                Promotion cancelled — {{ memberName }} was not made a steward.
               </p>
             </div>
 
@@ -122,7 +120,7 @@
               @click="handleCancel"
               class="flex-1 px-4 py-2.5 text-sm rounded-lg border border-destructive/40 text-destructive hover:bg-destructive/10 transition-colors"
             >
-              {{ isDemotion ? 'Cancel demotion' : 'Cancel promotion' }}
+              Cancel promotion
             </button>
             <button
               v-if="upgradeStarted && !isUpdating"
@@ -327,19 +325,19 @@ watch(() => props.show, (isOpen) => {
   }
 });
 
-// The cancel window is the long between-wallets wait: the 'wait' step for a
-// promotion, the 'demote' (reverse-rotation / co-signer wait) step for a
-// demotion (#872).
+// The cancel window is a PROMOTION's between-rounds wait (#872): cancelling
+// before round 2 leaves the group at its pre-round-2 state, which the promotion
+// path can resume/re-align from. A two-party demotion is a single rotation with
+// no between-wallet wait, so it is not cancellable (aborting after the acting
+// steward pre-rotated would strand the group).
 const canCancel = computed(
   () => upgradeStarted.value && isUpdating.value
-    && upgradeSteps.some(s => (s.id === 'wait' || s.id === 'demote') && s.status === 'active'),
+    && upgradeSteps.some(s => s.id === 'wait' && s.status === 'active'),
 );
 
 function handleCancel() {
-  // Cancel app-wide: the shared controller is the one threaded into both the
-  // promotion wait and the demotion's co-signer waits, so this works whether
-  // or not the modal holds its own controller (a demote routes through the
-  // composable's controller, not the modal's).
+  // The app-wide shared controller is the one threaded into the promotion
+  // wait; abort the local one too (they are linked) for belt-and-braces.
   cancelRotation();
   cancelController.value?.abort();
 }
@@ -386,7 +384,7 @@ async function handleConfirm() {
       // (promotion OR demotion).
       const msg = adminError.value ?? '';
       const cancelled = (cancelController.value?.signal.aborted ?? false)
-        || msg.startsWith('Promotion cancelled') || msg.startsWith('Demotion cancelled');
+        || msg.startsWith('Promotion cancelled');
       // Mark remaining pending steps: a cancel is not a failure, so its active
       // step reverts to pending rather than painting red.
       for (const step of upgradeSteps) {

@@ -1041,15 +1041,15 @@ export function useAdminActions() {
 
     // "A second rotation is refused while one waits" (#872) — a demotion is a
     // group rotation too, so it shares the one in-flight marker with promote.
-    // It IS cancellable: with other stewards remaining, the reverse rotation
-    // waits on each co-signer's rotation (minutes), so cancelRotation() aborts
-    // those waits exactly as it aborts a promotion's between-rounds wait.
+    // A two-party demotion is a SINGLE rotation with no between-wallet wait, so
+    // it is not cancellable: pendingRotationController stays null
+    // (cancelRotation() is a no-op during a demote), which is correct —
+    // aborting after the acting steward pre-rotated would strand the group.
     if (pendingRotationState.value) {
       error.value = rotationBusyMessage(pendingRotationState.value);
       return false;
     }
-    const controller = new AbortController();
-    pendingRotationController = controller;
+    pendingRotationController = null;
     pendingRotationState.value = { kind: 'demote', targetAid: stewardAid, startedAt: Date.now() };
 
     isProcessing.value = true;
@@ -1096,7 +1096,7 @@ export function useAdminActions() {
       // --- Step 1: reverse rotation — drop the steward's key from the group ---
       processingStep.value = 'Removing steward (reverse rotation)...';
       onStep?.('Removing steward (reverse rotation)...');
-      await keriClient.removeMemberFromOrgMultisig(orgName, stewardAid, personalAid.name, { signal: controller.signal });
+      await keriClient.removeMemberFromOrgMultisig(orgName, stewardAid, personalAid.name);
       console.log('[AdminActions] Steward removed from org multisig');
 
       // --- Steps 2-3: re-issue Membership at the non-steward role (revoke the
@@ -1109,13 +1109,6 @@ export function useAdminActions() {
       console.log('[AdminActions] Steward demotion complete');
       return true;
     } catch (err) {
-      if (err instanceof RotationCancelled) {
-        // Cancelled while waiting on a co-signer's rotation (#872): the group
-        // was not rotated to drop the steward, so no demotion took effect.
-        console.log('[AdminActions] Steward demotion cancelled before it completed');
-        error.value = 'Demotion cancelled — the member is still a steward.';
-        return false;
-      }
       console.error('[AdminActions] Failed to demote steward:', err);
       error.value = userFacingMessage(err);
       return false;

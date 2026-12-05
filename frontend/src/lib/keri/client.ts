@@ -2148,7 +2148,6 @@ export class KERIClient {
       adminSn: string;
       groupAid: string;
       round: 'round-1' | 'round-2';
-      signal?: AbortSignal;
     },
   ): Promise<Record<string, unknown>[]> {
     const states: Record<string, unknown>[] = [];
@@ -2167,12 +2166,8 @@ export class KERIClient {
         action: 'rotate',
       });
       try {
-        // The signal lets a demotion's co-signer wait be cancelled too (#872):
-        // with remaining co-signers this wait can run minutes, so it is a
-        // genuine cancel window, not only the promotion's.
-        await this.waitForMemberRotation(signer.aid, expected, { timeoutMs: 5 * 60_000, signal: opts.signal });
+        await this.waitForMemberRotation(signer.aid, expected, { timeoutMs: 5 * 60_000 });
       } catch (err) {
-        if (err instanceof RotationCancelled) throw err;
         throw new Error(
           `Steward ${signer.aid.slice(0, 12)}... did not rotate for ${opts.round} (needs sn=${expected}): ` +
           `${err instanceof Error ? err.message : String(err)}. Every current steward must be signed in ` +
@@ -2559,16 +2554,22 @@ export class KERIClient {
    * the caller never demotes itself (the UI gates self-action) and the last
    * steward is refused outright (the 1-of-1 floor lives one layer up).
    *
+   * Scope (#872): the two-party demotion — the acting steward demotes the one
+   * other steward, leaving itself the sole signer. A demotion that would leave
+   * OTHER co-signers behind is refused: the remaining co-signers would each
+   * have to rotate in lockstep (as in the add path), and a co-signer that
+   * fails to rotate AFTER the acting steward has pre-rotated would strand the
+   * group with no in-app re-align recovery. That multi-steward ceremony needs
+   * the live multi-wallet validation the two-party acceptance does not cover.
+   *
    * @param groupName - Local alias of the group AID
    * @param demotedAidPrefix - Prefix of the steward AID to drop from the signers
    * @param masterAidName - Local alias of the acting steward's personal AID
-   * @param opts.signal - Cancel the co-signer rotation waits (#872).
    */
   async removeMemberFromOrgMultisig(
     groupName: string,
     demotedAidPrefix: string,
     masterAidName: string,
-    opts: { signal?: AbortSignal } = {},
   ): Promise<void> {
     if (!this.client) throw new Error('Not initialized');
     await this.ensureConnected();
@@ -2622,55 +2623,48 @@ export class KERIClient {
     const remaining = signersBefore.filter((s) => s.aid !== demotedAidPrefix);
     const coSigners = remaining.slice(1);
 
-    // Guard the multi-steward case conservatively, mirroring addMemberRound2's
-    // refusal above two signers (#872): dropping a signer that is not last in
-    // the group's key order shifts the remaining signers' positional indices,
-    // and signify derives a co-signature's prior-next index by position — so a
-    // 3+ steward removal of a non-last signer risks "Invalid signing index" for
-    // a remaining co-signer and needs the live multi-wallet validation the
-    // two-party acceptance does not cover. The two-party demotion (admin + one
-    // steward, zero co-signers remaining) is unaffected.
-    const demotedIdx = signersBefore.findIndex((s) => s.aid === demotedAidPrefix);
-    if (coSigners.length > 0 && demotedIdx !== signersBefore.length - 1) {
+    // Conservative multi-steward refusal (#872): if demoting would leave OTHER
+    // co-signers behind, refuse. Those co-signers would each have to rotate in
+    // lockstep after the acting steward pre-rotates (step b), and a co-signer
+    // that fails to rotate would strand the group with no in-app re-align
+    // recovery (addMemberRound2's re-align is two-party only). The two-party
+    // demotion — acting steward + the one demoted steward, zero co-signers
+    // remaining — is the acceptance scope and the only case allowed here; it
+    // needs no co-signer rotation, so there is no strand-on-failure window.
+    if (coSigners.length > 0) {
       throw new Error(
-        `Demoting ${demotedAidPrefix.slice(0, 12)}... would reorder the signers of "${groupName}" ` +
-        `(it is signer #${demotedIdx} of ${signersBefore.length}, not the last). Removing a non-last ` +
-        'signer from a group with other co-signers is not yet supported from the app — remove the ' +
-        'most-recently-added steward first, or use manual KERI recovery.',
+        `Demoting ${demotedAidPrefix.slice(0, 12)}... from "${groupName}" would leave ` +
+        `${coSigners.length} other steward(s) as co-signer(s). Demotion from a group with three or ` +
+        'more stewards is not yet supported from the app — it needs a multi-wallet rotation ceremony. ' +
+        'Demote down to two stewards one at a time, or use manual KERI recovery.',
       );
     }
     console.log(
       `[KERIClient] removeMemberFromOrgMultisig: ${signersBefore.length} signer(s), ` +
-      `keeping ${remaining.length} (${coSigners.length} co-signer(s) to carry forward)`,
+      `keeping ${remaining.length} (acting steward becomes the sole signer)`,
     );
 
     // (b) Pre-rotate master so its pre-committed next key becomes current.
     await this.rotatePersonalAid(masterAidName);
     const masterAid = await this.client.identifiers().get(masterAidName);
 
-    // (c) The REMAINING co-signers rotate in lockstep, exactly as for an add —
-    //     a rotation can only install keys the prior event pre-committed. The
-    //     demoted steward is NOT signalled, so it never rotates and is dropped.
-    const coSignerStates = await this.rotateCoSigners(coSigners, {
-      adminAid: masterAid.prefix,
-      adminSn: masterAid.state.s as string,
-      groupAid: groupBefore.prefix,
-      round: 'round-1',
-      signal: opts.signal,
-    });
-
-    // (d) Group rotation: only the remaining signers, in the group's key order.
+    // (c) Group rotation: only the acting steward remains (two-party demotion),
+    //     so there are no co-signers to rotate — the demoted steward is simply
+    //     dropped from states/rstates. This is a single rotation with no
+    //     between-wallet wait, so there is nothing to cancel partway.
     const masterState = await this.keyStateOf(masterAid.prefix);
     const rot = await this.client.identifiers().rotate(groupName, {
-      states: [masterState, ...coSignerStates],
-      rstates: [masterState, ...coSignerStates],
+      states: [masterState],
+      rstates: [masterState],
     });
     await this.awaitGroupRotationOp(await rot.op(), 'removeMemberFromOrgMultisig');
     const rotSn = this.rotationSn(rot);
     if (rotSn) await this.awaitGroupKeyState(groupBefore.prefix, rotSn, 'removeMemberFromOrgMultisig');
 
-    // (e) Carry the receipted rotation to the remaining co-signers (the demoted
-    //     steward is not a recipient — it is no longer part of the group).
+    // (e) In the two-party demotion there are no remaining co-signers to carry
+    //     the rotation to (recipients is empty); the demoted steward learns its
+    //     key was dropped on its next witness sync. The push stays guarded for
+    //     when the multi-steward path is lifted.
     const recipients = coSigners.map((s) => s.aid);
     await this.resolveViaWitnesses(groupBefore.prefix);
     if (recipients.length > 0) {

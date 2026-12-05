@@ -128,26 +128,10 @@ describe('demoteSteward (#872)', () => {
     // Sync-before-act ran, then the reverse rotation, with the org alias +
     // demoted AID + the acting steward's personal AID.
     expect(keriClientMock.syncGroupFromWitnesses).toHaveBeenCalledWith('ORGAID');
-    expect(keriClientMock.removeMemberFromOrgMultisig).toHaveBeenCalledWith(
-      'org',
-      'DMEMBER',
-      'admin',
-      expect.objectContaining({ signal: expect.anything() }),
-    );
+    expect(keriClientMock.removeMemberFromOrgMultisig).toHaveBeenCalledWith('org', 'DMEMBER', 'admin');
     // Credential reverted to the member role.
     expect(keriClientMock.revokeCredential).toHaveBeenCalledWith('ORGAID', 'EOLD');
     expect(issueCredential.mock.calls[0]![4]).toMatchObject({ role: 'member' });
-  });
-
-  it('reports a cancellation when the reverse rotation is cancelled mid co-signer wait', async () => {
-    keriClientMock.removeMemberFromOrgMultisig.mockRejectedValueOnce(new RotationCancelled());
-    const actions = useAdminActions();
-    const ok = await actions.demoteSteward('DMEMBER', 'Member');
-    expect(ok).toBe(false);
-    expect(actions.error.value).toContain('Demotion cancelled');
-    // The group was not rotated to drop the steward, so no credential revert ran.
-    expect(issueCredential).not.toHaveBeenCalled();
-    expect(actions.pendingRotation.value).toBeNull();
   });
 
   it('refuses to demote yourself', async () => {

@@ -70,10 +70,12 @@ describe('removeMemberFromOrgMultisig guards (#872)', () => {
     expect(rotateSpy).not.toHaveBeenCalled();
   });
 
-  it('refuses removing a non-last signer while co-signers remain (would reorder)', async () => {
-    // Demote the middle signer of a 3-steward group → remaining co-signer THIRD.
+  it('refuses a multi-steward demotion that would leave other co-signers (3+ group)', async () => {
+    // A 3-steward group: demoting any one leaves another steward as a co-signer,
+    // which the two-party acceptance scope does not cover.
     const { kc, rotateSpy } = setup([sig(ADMIN), sig(STEWARD), sig(THIRD)]);
-    await expect(kc.removeMemberFromOrgMultisig('org', STEWARD, 'adminName')).rejects.toThrow(/reorder the signers/);
+    await expect(kc.removeMemberFromOrgMultisig('org', STEWARD, 'adminName')).rejects.toThrow(/other steward/);
+    await expect(kc.removeMemberFromOrgMultisig('org', THIRD, 'adminName')).rejects.toThrow(/other steward/);
     expect(rotateSpy).not.toHaveBeenCalled();
   });
 
