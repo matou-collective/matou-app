@@ -25,6 +25,7 @@ const h = vi.hoisted(() => {
       payload: Record<string, unknown>,
     ) => Promise<unknown>,
     backendKind: 'idss',
+    listThrows: false,
   };
   return { wallet, doorPosts, state };
 });
@@ -59,6 +60,7 @@ vi.mock('src/lib/keri/client', () => {
   // Seeker filter. The composable's lookups are all server-filtered, so they
   // survive a wallet bigger than the cap.
   const list = vi.fn(async (kargs) => {
+    if (h.state.listThrows) throw new Error('KERIA list transient failure');
     const filter = kargs?.filter;
     if (filter) {
       const rows = h.wallet.filter(
@@ -153,8 +155,10 @@ describe('suspend / re-admit / remove roster states (#869)', () => {
     h.doorPosts.length = 0;
     h.state.doorPostBehavior = async () => ({ ok: true });
     h.state.backendKind = 'idss';
+    h.state.listThrows = false;
     revokeCredential.mockClear();
     issueCredential.mockClear();
+    vi.mocked(removeMemberAPI).mockClear();
     vi.mocked(openDoor).mockClear();
   });
 
@@ -252,6 +256,25 @@ describe('suspend / re-admit / remove roster states (#869)', () => {
       route: '/directory/roster/state',
       payload: { aid: 'DMEMBER', state: 'removed' },
     });
+  });
+
+  // --- fail-closed: a lookup failure must never be read as 'nothing to revoke' ---
+
+  it('suspend FAILS CLOSED when the credential lookup errors (never a silent half-done)', async () => {
+    seedMembership('DMEMBER');
+    h.state.listThrows = true;
+    const ok = await useAdminActions().suspendMember('DMEMBER');
+    expect(ok).toBe(false); // reported as a partial run, retryable — not success
+    expect(revokeCredential).not.toHaveBeenCalled();
+  });
+
+  it('remove FAILS CLOSED when the credential lookup errors (no soft-delete, no `removed`)', async () => {
+    seedMembership('DMEMBER');
+    h.state.listThrows = true;
+    const ok = await useAdminActions().removeMember('DMEMBER', 'EMEM', 'x');
+    expect(ok).toBe(false);
+    expect(vi.mocked(removeMemberAPI)).not.toHaveBeenCalled();
+    expect(h.doorPosts.some((p) => p.route === '/directory/roster/state')).toBe(false);
   });
 
   it('suspend finds the membership past signify-ts\'s 25-row unfiltered cap', async () => {

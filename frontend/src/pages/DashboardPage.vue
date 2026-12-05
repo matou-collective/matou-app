@@ -964,12 +964,24 @@ async function handleRemoveMember(aid: string, reason?: string) {
   }
 }
 
+// Refresh BOTH profile stores after a status change: the status chip and the
+// Suspend/Re-admit toggle read membershipStatus off the CommunityProfile, which
+// findCommunityProfile reads from communityReadOnlyProfiles — loading only
+// loadCommunityProfiles (SharedProfiles) would leave the toggle stale until the
+// SSE profile:updated broadcast converges.
+async function refreshMemberProfiles() {
+  await Promise.all([
+    profilesStore.loadCommunityProfiles(),
+    profilesStore.loadCommunityReadOnlyProfiles(),
+  ]);
+}
+
 async function handleSuspendMember(aid: string) {
   clearError();
   statusActionLabel.value = 'Suspending Member';
   try {
     const success = await suspendMember(aid);
-    if (success) await profilesStore.loadCommunityProfiles();
+    if (success) await refreshMemberProfiles();
   } finally {
     statusActionLabel.value = '';
   }
@@ -980,7 +992,7 @@ async function handleReadmitMember(aid: string) {
   statusActionLabel.value = 'Re-admitting Member';
   try {
     const success = await readmitMember(aid);
-    if (success) await profilesStore.loadCommunityProfiles();
+    if (success) await refreshMemberProfiles();
   } finally {
     statusActionLabel.value = '';
   }

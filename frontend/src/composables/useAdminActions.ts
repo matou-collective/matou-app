@@ -284,21 +284,34 @@ export function useAdminActions() {
 
   /**
    * The SAID of the member's LIVE (non-revoked) Membership credential, or
-   * `null` when they hold none. Uses the server-filtered, revocation-aware
-   * lookup (`findActiveIssuedCredentialSaid`) rather than an unfiltered
-   * `credentials().list()` — signify-ts caps an unfiltered list at 25 rows, so
-   * on an org agent that has issued more than that the membership would fall
-   * off the page, and the unfiltered list also returns revoked entries that a
-   * re-revoke would reject at the TEL. A suspend / remove of a member whose
-   * Membership is ALREADY revoked therefore finds nothing live and simply skips
-   * the revoke (the act converges rather than failing on a second rev).
+   * `null` when they genuinely hold none. Server-filtered on (issuee, schema)
+   * so it survives signify-ts's 25-row unfiltered-list cap, and revocation-aware
+   * so an ALREADY-revoked credential is never handed back as a revoke target (a
+   * second rev is rejected at the TEL).
+   *
+   * Crucially this FAILS CLOSED: a transient `credentials().list()` error
+   * PROPAGATES (the caller aborts and retries), it is NOT swallowed into a
+   * `null`. `findActiveIssuedCredentialSaid` fails OPEN by design — safe for
+   * issuance idempotency ("is it already issued?") but wrong here, where a null
+   * tells a suspend/remove to SKIP the revoke; a lookup failure must never be
+   * read as "nothing to revoke" and silently leave a live Membership behind.
    */
   async function findLiveMembershipSaid(
     client: NonNullable<ReturnType<typeof keriClient.getSignifyClient>>,
     memberAid: string,
   ): Promise<string | null> {
     const membershipSchema = await resolveMembershipSchema();
-    return findActiveIssuedCredentialSaid(client, membershipSchema, memberAid);
+    const creds = (await client.credentials().list({
+      filter: { '-a-i': memberAid, '-s': membershipSchema },
+      limit: 100,
+    })) as Array<{ sad: { d: string; s: string; a?: Record<string, unknown> }; status?: { et?: string; s?: string } }>;
+    const live = creds.find(
+      (c) =>
+        c.sad.s === membershipSchema &&
+        (c.sad.a?.i as string) === memberAid &&
+        !isCredentialRevoked(c as unknown as WalletCredential),
+    );
+    return live?.sad.d ?? null;
   }
 
   /**
