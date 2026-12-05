@@ -2148,6 +2148,7 @@ export class KERIClient {
       adminSn: string;
       groupAid: string;
       round: 'round-1' | 'round-2';
+      signal?: AbortSignal;
     },
   ): Promise<Record<string, unknown>[]> {
     const states: Record<string, unknown>[] = [];
@@ -2166,8 +2167,12 @@ export class KERIClient {
         action: 'rotate',
       });
       try {
-        await this.waitForMemberRotation(signer.aid, expected, { timeoutMs: 5 * 60_000 });
+        // The signal lets a demotion's co-signer wait be cancelled too (#872):
+        // with remaining co-signers this wait can run minutes, so it is a
+        // genuine cancel window, not only the promotion's.
+        await this.waitForMemberRotation(signer.aid, expected, { timeoutMs: 5 * 60_000, signal: opts.signal });
       } catch (err) {
+        if (err instanceof RotationCancelled) throw err;
         throw new Error(
           `Steward ${signer.aid.slice(0, 12)}... did not rotate for ${opts.round} (needs sn=${expected}): ` +
           `${err instanceof Error ? err.message : String(err)}. Every current steward must be signed in ` +
@@ -2557,11 +2562,13 @@ export class KERIClient {
    * @param groupName - Local alias of the group AID
    * @param demotedAidPrefix - Prefix of the steward AID to drop from the signers
    * @param masterAidName - Local alias of the acting steward's personal AID
+   * @param opts.signal - Cancel the co-signer rotation waits (#872).
    */
   async removeMemberFromOrgMultisig(
     groupName: string,
     demotedAidPrefix: string,
     masterAidName: string,
+    opts: { signal?: AbortSignal } = {},
   ): Promise<void> {
     if (!this.client) throw new Error('Not initialized');
     await this.ensureConnected();
@@ -2614,6 +2621,24 @@ export class KERIClient {
     // Everyone who stays, admin first; the demoted steward is simply absent.
     const remaining = signersBefore.filter((s) => s.aid !== demotedAidPrefix);
     const coSigners = remaining.slice(1);
+
+    // Guard the multi-steward case conservatively, mirroring addMemberRound2's
+    // refusal above two signers (#872): dropping a signer that is not last in
+    // the group's key order shifts the remaining signers' positional indices,
+    // and signify derives a co-signature's prior-next index by position — so a
+    // 3+ steward removal of a non-last signer risks "Invalid signing index" for
+    // a remaining co-signer and needs the live multi-wallet validation the
+    // two-party acceptance does not cover. The two-party demotion (admin + one
+    // steward, zero co-signers remaining) is unaffected.
+    const demotedIdx = signersBefore.findIndex((s) => s.aid === demotedAidPrefix);
+    if (coSigners.length > 0 && demotedIdx !== signersBefore.length - 1) {
+      throw new Error(
+        `Demoting ${demotedAidPrefix.slice(0, 12)}... would reorder the signers of "${groupName}" ` +
+        `(it is signer #${demotedIdx} of ${signersBefore.length}, not the last). Removing a non-last ` +
+        'signer from a group with other co-signers is not yet supported from the app — remove the ' +
+        'most-recently-added steward first, or use manual KERI recovery.',
+      );
+    }
     console.log(
       `[KERIClient] removeMemberFromOrgMultisig: ${signersBefore.length} signer(s), ` +
       `keeping ${remaining.length} (${coSigners.length} co-signer(s) to carry forward)`,
@@ -2631,6 +2656,7 @@ export class KERIClient {
       adminSn: masterAid.state.s as string,
       groupAid: groupBefore.prefix,
       round: 'round-1',
+      signal: opts.signal,
     });
 
     // (d) Group rotation: only the remaining signers, in the group's key order.

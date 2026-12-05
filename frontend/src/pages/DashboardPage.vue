@@ -981,6 +981,9 @@ function handleRoleUpdated(newRole: string) {
   if (selectedMember.value?.community) {
     (selectedMember.value.community as Record<string, unknown>).role = newRole;
   }
+  // A promote/demote changed the group's signer set — re-read it so the
+  // solo-steward nudge appears/disappears without a reload (#872).
+  void refreshOrgWitnesses();
 }
 </script>
 

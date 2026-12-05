@@ -1041,16 +1041,16 @@ export function useAdminActions() {
 
     // "A second rotation is refused while one waits" (#872) — a demotion is a
     // group rotation too, so it shares the one in-flight marker with promote.
-    // A demotion is a SINGLE rotation with no between-rounds wait, so there is
-    // nothing to cancel: pendingRotationController stays null (cancelRotation()
-    // is a no-op during a demote) and the dashboard notice offers no cancel.
+    // It IS cancellable: with other stewards remaining, the reverse rotation
+    // waits on each co-signer's rotation (minutes), so cancelRotation() aborts
+    // those waits exactly as it aborts a promotion's between-rounds wait.
     if (pendingRotationState.value) {
       error.value = rotationBusyMessage(pendingRotationState.value);
       return false;
     }
-    pendingRotationController = null;
-    const demoteMarker: PendingRotation = { kind: 'demote', targetAid: stewardAid, startedAt: Date.now() };
-    pendingRotationState.value = demoteMarker;
+    const controller = new AbortController();
+    pendingRotationController = controller;
+    pendingRotationState.value = { kind: 'demote', targetAid: stewardAid, startedAt: Date.now() };
 
     isProcessing.value = true;
     processingStep.value = 'Preparing...';
@@ -1096,7 +1096,7 @@ export function useAdminActions() {
       // --- Step 1: reverse rotation — drop the steward's key from the group ---
       processingStep.value = 'Removing steward (reverse rotation)...';
       onStep?.('Removing steward (reverse rotation)...');
-      await keriClient.removeMemberFromOrgMultisig(orgName, stewardAid, personalAid.name);
+      await keriClient.removeMemberFromOrgMultisig(orgName, stewardAid, personalAid.name, { signal: controller.signal });
       console.log('[AdminActions] Steward removed from org multisig');
 
       // --- Steps 2-3: re-issue Membership at the non-steward role (revoke the
@@ -1109,6 +1109,13 @@ export function useAdminActions() {
       console.log('[AdminActions] Steward demotion complete');
       return true;
     } catch (err) {
+      if (err instanceof RotationCancelled) {
+        // Cancelled while waiting on a co-signer's rotation (#872): the group
+        // was not rotated to drop the steward, so no demotion took effect.
+        console.log('[AdminActions] Steward demotion cancelled before it completed');
+        error.value = 'Demotion cancelled — the member is still a steward.';
+        return false;
+      }
       console.error('[AdminActions] Failed to demote steward:', err);
       error.value = userFacingMessage(err);
       return false;
@@ -1116,10 +1123,10 @@ export function useAdminActions() {
       isProcessing.value = false;
       processingStep.value = '';
       // Only one rotation runs at a time (the concurrency guard refuses a
-      // second), so this demotion owns the marker — clear it. (A ref wraps its
-      // object value in a reactive proxy, so an identity check against the raw
-      // marker would never match; an unconditional clear is both correct and
-      // simpler here.)
+      // second), so this demotion owns the marker — clear it unconditionally
+      // (a ref proxies its object value, so an identity check would never
+      // match the raw marker).
+      pendingRotationController = null;
       pendingRotationState.value = null;
     }
   }

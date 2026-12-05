@@ -17,9 +17,12 @@ describe('PendingRotationNotice (#872)', () => {
     expect(w.emitted('cancel')).toHaveLength(1);
   });
 
-  it('renders nothing for a demotion (a single rotation has no cancellable wait)', () => {
+  it('shows a cancellable notice for a demotion in flight (it waits on co-signers)', async () => {
     const w = mount(PendingRotationNotice, { props: { rotation: demote } });
-    expect(w.find('[data-test="pending-rotation-notice"]').exists()).toBe(false);
+    expect(w.find('[data-test="pending-rotation-notice"]').exists()).toBe(true);
+    expect(w.text()).toContain('Demotion');
+    await w.get('[data-test="pending-rotation-cancel"]').trigger('click');
+    expect(w.emitted('cancel')).toHaveLength(1);
   });
 
   it('renders nothing when no rotation is in flight', () => {

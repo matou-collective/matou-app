@@ -1,9 +1,8 @@
 <template>
-  <!-- Only a PROMOTION waits (for the invitee's wallet to accept and rotate),
-       so only a promotion is cancellable (#872). A demotion is a single
-       rotation with no between-rounds wait — nothing to surface here. -->
+  <!-- A rotation (promote or demote) waits on the other wallets to rotate, so
+       any steward may cancel it before it completes (#872). -->
   <div
-    v-if="rotation && rotation.kind === 'promote'"
+    v-if="rotation"
     data-test="pending-rotation-notice"
     class="pending-rotation-notice card"
   >
@@ -11,11 +10,7 @@
       <span class="notice-icon" aria-hidden="true">⏳</span>
       <div class="notice-text">
         <strong class="notice-headline">{{ headline }}</strong>
-        <p class="notice-hint">
-          This promotion is waiting for the other wallet to accept and rotate.
-          Any steward may cancel it before it completes — the member is simply
-          not made a steward.
-        </p>
+        <p class="notice-hint">{{ hint }}</p>
       </div>
       <button
         type="button"
@@ -41,8 +36,16 @@ const headline = computed(() => {
   const r = props.rotation;
   if (!r) return '';
   const who = r.targetName || `${r.targetAid.slice(0, 12)}…`;
-  return `Promotion of ${who} in progress`;
+  return r.kind === 'promote'
+    ? `Promotion of ${who} in progress`
+    : `Demotion of ${who} in progress`;
 });
+
+const hint = computed(() =>
+  props.rotation?.kind === 'promote'
+    ? 'This promotion is waiting for the other wallet to accept and rotate. Any steward may cancel it before it completes — the member is simply not made a steward.'
+    : 'This demotion is waiting for the other stewards to rotate. Any steward may cancel it before it completes — the member stays a steward.',
+);
 </script>
 
 <style scoped>
