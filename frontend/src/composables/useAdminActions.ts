@@ -19,7 +19,9 @@ import { resolveIssuingRegistry, resolveOrgRegistryId } from 'src/lib/keri/regis
 import { pushHistoryWhenSigner } from 'src/lib/keri/steward/promotionHistory';
 import { findActiveIssuedCredentialSaid } from 'src/lib/keri/notifications';
 import { secureStorage } from 'src/lib/secureStorage';
-import { NotJoined, userFacingMessage } from 'src/lib/keri/steward/errors';
+import { NotJoined, DoorRefused, userFacingMessage } from 'src/lib/keri/steward/errors';
+import { getSigner } from 'src/lib/signin/signer';
+import { openDoor, ACCEPT_PATH } from 'src/lib/keri/steward/door';
 
 // Membership credential schema — the coa-shared Mātou fallback. An IDSS
 // community names its OWN Membership schema in the descriptor; every issuance
@@ -196,6 +198,53 @@ export function useAdminActions() {
       config = r.status === 'configured' ? r.config : r.status === 'server_unreachable' ? r.cached : null;
     } catch { /* fall through to stored */ }
     return resolveOrgGroupPrefix(client, config, await secureStorage.getItem('matou_org_aid'));
+  }
+
+  /**
+   * Push an issued credential's bytes to the directory through the steward door
+   * (ADR 0311 d.7, spec §4.3). Every credential the app issues is pushed at
+   * issuance: the directory no longer refills from a steward unlocking a seat
+   * (this amends idss ADR 0291) — it refills from the issuing wallet's push and
+   * from sign-in presentations.
+   *
+   * Only on an IDSS backend: a Coa-only backend has no gateway/directory, so
+   * this is a no-op there. Best-effort and NON-FATAL in the spirit of
+   * `pushKelToAgent` — the credential is already minted and granted to the
+   * member, so a failed push surfaces a warning and is retried on the next act,
+   * NEVER fails the issuance (partial-issuance honesty, idss DDR 0217 r.5). The
+   * accept route is idempotent on SAID, so a re-push is a no-op on the gateway.
+   */
+  async function pushIssuedCredential(credentialSaid: string): Promise<void> {
+    let descriptor;
+    try {
+      descriptor = await getCommunityDescriptor();
+    } catch {
+      return; // no descriptor → cannot be an IDSS backend; nothing to push to
+    }
+    if (descriptor.backend_kind !== BACKEND_KIND_IDSS) return;
+
+    try {
+      const orgAid = await getOrgAidName();
+      const signer = await getSigner(orgAid);
+      const door = await openDoor({
+        apiUrl: descriptor.api_url ?? '',
+        aid: orgAid,
+        sign: (message: string) => signer.sign(message),
+      });
+      const bytes = await keriClient.exportCredential(credentialSaid);
+      await door.post(ACCEPT_PATH, { said: credentialSaid, credential: bytes });
+      console.log('[AdminActions] Pushed issued credential to the directory:', credentialSaid);
+    } catch (err) {
+      // 409 is the directory already holding this SAID — idempotent success, not
+      // a failure (ADR 0311 d.7 guard; the app may re-push freely).
+      if (err instanceof DoorRefused && err.status === 409) {
+        console.log('[AdminActions] Credential already in the directory (idempotent):', credentialSaid);
+        return;
+      }
+      notifyApprovalWarning(
+        `Member credential issued, but it could not be published to the directory yet (${userFacingMessage(err)}). It will be retried on the next steward action.`,
+      );
+    }
   }
 
   /**
@@ -496,6 +545,13 @@ export function useAdminActions() {
       // polling.
       await keriClient.pushKelToAgent(issuerAidName, registration.applicantAid);
 
+      // 6a-bis. Push the issued Membership credential to the directory through
+      //     the steward door (ADR 0311 d.7, spec §4.3). On an IDSS backend this
+      //     is what makes the approved member appear in the control-panel roster
+      //     without any seat; on a Coa-only backend it is a no-op. Best-effort:
+      //     a failed push warns and is retried later, never fails the approval.
+      await pushIssuedCredential(credentialSaid);
+
       // 6b. Update CommunityProfile with real credential SAID.
       //     The CommunityProfile was created in step 4 by initMemberProfiles with
       //     credentialSaid='pending'. It carries only the admin-managed membership
@@ -714,6 +770,11 @@ export function useAdminActions() {
       `Role updated to ${newRole}`,
     );
     console.log('[AdminActions] New credential issued:', credResult.said);
+
+    // Push the re-issued credential to the directory through the steward door
+    // (ADR 0311 d.7, spec §4.3) so the directory reflects the member's new
+    // standing. IDSS-only and best-effort — a no-op on a Coa-only backend.
+    await pushIssuedCredential(credResult.said);
 
     // Update CommunityProfile with the new credential SAID + role. Read the
     // existing profile first (createOrUpdateProfile is full-replace) so display
@@ -1279,6 +1340,7 @@ export function useAdminActions() {
     addStewardToOrgMultisig,
     upgradeMemberToSteward,
     reissueMembershipCredential,
+    pushIssuedCredential,
     runAdoptWitnesses,
     declineRegistration,
     sendMessageToApplicant,
