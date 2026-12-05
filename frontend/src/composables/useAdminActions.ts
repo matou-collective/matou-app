@@ -19,7 +19,7 @@ import { resolveIssuingRegistry, resolveOrgRegistryId } from 'src/lib/keri/regis
 import { pushHistoryWhenSigner } from 'src/lib/keri/steward/promotionHistory';
 import { findActiveIssuedCredentialSaid } from 'src/lib/keri/notifications';
 import { secureStorage } from 'src/lib/secureStorage';
-import { NotJoined, userFacingMessage } from 'src/lib/keri/steward/errors';
+import { NotJoined, RotationCancelled, userFacingMessage } from 'src/lib/keri/steward/errors';
 
 // Membership credential schema — the coa-shared Mātou fallback. An IDSS
 // community names its OWN Membership schema in the descriptor; every issuance
@@ -748,6 +748,7 @@ export function useAdminActions() {
     stewardAid: string,
     newRole: string,
     onStep?: (step: string) => void,
+    opts: { signal?: AbortSignal } = {},
   ): Promise<boolean> {
     const client = keriClient.getSignifyClient();
     if (!client) {
@@ -876,7 +877,10 @@ export function useAdminActions() {
         // --- Step 2b: Wait for the steward's frontend to accept and rotate ---
         processingStep.value = 'Waiting for steward to accept...';
         onStep?.('Waiting for steward to accept...');
-        await keriClient.waitForMemberRotation(stewardAid, expectedStewardSn, { timeoutMs: 5 * 60_000 });
+        // The between-rounds wait is the cancel window (#872): aborting here
+        // throws RotationCancelled, so round 2 never commits and the group is
+        // left at its pre-round-2 key state.
+        await keriClient.waitForMemberRotation(stewardAid, expectedStewardSn, { timeoutMs: 5 * 60_000, signal: opts.signal });
 
         // --- Step 2c: Round 2 — admin pre-rotates again, member becomes signer ---
         processingStep.value = 'Promoting steward to signer (round 2)...';
@@ -920,7 +924,115 @@ export function useAdminActions() {
       console.log('[AdminActions] Steward upgrade complete');
       return true;
     } catch (err) {
+      if (err instanceof RotationCancelled) {
+        // The steward cancelled during the between-rounds wait (#872): round 2
+        // never committed, so the member was NOT promoted. Not an error.
+        console.log('[AdminActions] Steward promotion cancelled before it completed');
+        error.value = 'Promotion cancelled — the member was not made a steward.';
+        return false;
+      }
       console.error('[AdminActions] Failed to upgrade steward:', err);
+      error.value = userFacingMessage(err);
+      return false;
+    } finally {
+      isProcessing.value = false;
+      processingStep.value = '';
+    }
+  }
+
+  /**
+   * Demote a steward (idss ADR 0311 d.13, #872): the reverse of
+   * {@link upgradeMemberToSteward}. Drops the steward's key from the org group
+   * AID (a single reverse rotation), then re-issues the member their Membership
+   * credential at the non-steward role — ordering rotation-then-credential
+   * exactly as the promotion orders it.
+   *
+   * Sync-before-act is mandatory: start from the witnessed group KEL with every
+   * peer steward's act applied, or the reverse rotation forks the group (the
+   * same guard promote uses). The 1-of-1 floor is enforced below (the KERI
+   * client refuses to leave the group with no signer) — the last steward is
+   * refused outright.
+   *
+   * NOTE (#868 dependency): ADR 0311 d.13 also revokes the Administrator
+   * credential the promotion issued, floor-gated through the steward door
+   * (§5.3 — you cannot demote the last Administrator). Issuing/revoking the
+   * Administrator credential and the door floor-ask are #868's; until they
+   * land, promotion carries the steward role on the Membership credential and
+   * this demotion reverts it there. When #868 lands, the Administrator revoke
+   * (floor-gated) is appended here after the reverse rotation.
+   *
+   * @param stewardAid - Personal AID prefix of the steward to demote
+   * @param newRole - Non-steward role to re-issue Membership at (default 'Member')
+   */
+  async function demoteSteward(
+    stewardAid: string,
+    newRole = 'Member',
+    onStep?: (step: string) => void,
+  ): Promise<boolean> {
+    const client = keriClient.getSignifyClient();
+    if (!client) {
+      console.error('[AdminActions] No SignifyClient for steward demotion');
+      return false;
+    }
+
+    isProcessing.value = true;
+    processingStep.value = 'Preparing...';
+    error.value = null;
+
+    try {
+      processingStep.value = 'Resolving steward identity...';
+      onStep?.('Resolving steward identity...');
+      console.log(`[AdminActions] Demoting steward ${stewardAid.slice(0, 12)}... from org multisig`);
+
+      const orgAidPrefix = await getOrgAidName();
+      // Sync-before-act: the demotion rotates this wallet's key, after which an
+      // unapplied act signed under the old key state can't be replayed. Same
+      // fork guard the promotion uses.
+      await keriClient.syncGroupFromWitnesses(orgAidPrefix);
+      const { useOrgActInbox } = await import('src/composables/useOrgActInbox');
+      const inbox = useOrgActInbox();
+      await inbox.drain();
+      if (inbox.pending.value > 0) {
+        throw new Error(`Changes from other stewards not applied yet — try again (${inbox.lastError.value ?? `${inbox.pending.value} pending`})`);
+      }
+
+      const aids = await client.identifiers().list();
+      const orgAid = aids.aids?.find((a: { prefix: string }) => a.prefix === orgAidPrefix);
+      const orgName = orgAid?.name;
+      if (!orgName) throw new Error('Could not find org AID name');
+
+      const personalAid = aids.aids?.find((a: { prefix: string; name: string }) =>
+        a.prefix !== orgAidPrefix && !a.name?.includes('org')
+      );
+      if (!personalAid) throw new Error('Could not find admin personal AID');
+      if (personalAid.prefix === stewardAid) {
+        throw new Error('A steward cannot demote themselves — ask another steward.');
+      }
+
+      // Resolve the demoted steward so currentGroupSigners can read its key
+      // state and attribute it to the group's signing keys.
+      const cesrUrl = keriClient.getCesrUrl();
+      if (cesrUrl) {
+        await keriClient.resolveOOBI(`${cesrUrl}/oobi/${stewardAid}`, undefined, 30000);
+      }
+
+      // --- Step 1: reverse rotation — drop the steward's key from the group ---
+      processingStep.value = 'Removing steward (reverse rotation)...';
+      onStep?.('Removing steward (reverse rotation)...');
+      await keriClient.removeMemberFromOrgMultisig(orgName, stewardAid, personalAid.name);
+      console.log('[AdminActions] Steward removed from org multisig');
+
+      // --- Steps 2-3: re-issue Membership at the non-steward role (revoke the
+      // steward-role credential + issue a member one), ordered rotation-then-
+      // credential exactly as the promotion orders it. ---
+      const reissued = await reissueMembershipCredential(stewardAid, newRole, onStep);
+      if (!reissued) throw new Error('Credential re-issue failed during steward demotion');
+
+      onStep?.('Complete');
+      console.log('[AdminActions] Steward demotion complete');
+      return true;
+    } catch (err) {
+      console.error('[AdminActions] Failed to demote steward:', err);
       error.value = userFacingMessage(err);
       return false;
     } finally {
@@ -1278,6 +1390,7 @@ export function useAdminActions() {
     approveRegistration,
     addStewardToOrgMultisig,
     upgradeMemberToSteward,
+    demoteSteward,
     reissueMembershipCredential,
     runAdoptWitnesses,
     declineRegistration,

@@ -34,13 +34,15 @@ vi.mock('src/composables/usePreCreatedInvite', () => ({
 
 const spies = vi.hoisted(() => ({
   upgradeMemberToSteward: vi.fn(async () => true),
+  demoteSteward: vi.fn(async () => true),
   reissueMembershipCredential: vi.fn(async () => true),
   updateMemberRole: vi.fn(async () => ({ error: null })),
 }));
-const { upgradeMemberToSteward, reissueMembershipCredential, updateMemberRole } = spies;
+const { upgradeMemberToSteward, demoteSteward, reissueMembershipCredential, updateMemberRole } = spies;
 vi.mock('src/composables/useAdminActions', () => ({
   useAdminActions: () => ({
     upgradeMemberToSteward: spies.upgradeMemberToSteward,
+    demoteSteward: spies.demoteSteward,
     reissueMembershipCredential: spies.reissueMembershipCredential,
   }),
 }));
@@ -119,9 +121,37 @@ describe('#669 Change Role editor — Founding Member is a promotion, not a gran
     await confirm!.trigger('click');
     await flushPromises();
 
-    // The promotion rail runs; the plain role-history re-issue does NOT.
-    expect(upgradeMemberToSteward).toHaveBeenCalledWith('DMEMBER', 'Founding Member', expect.anything());
+    // The promotion rail runs; the plain role-history re-issue does NOT. The
+    // 4th arg is the cancel handle (#872): a { signal } for the between-rounds
+    // wait.
+    expect(upgradeMemberToSteward).toHaveBeenCalledWith(
+      'DMEMBER',
+      'Founding Member',
+      expect.anything(),
+      expect.objectContaining({ signal: expect.anything() }),
+    );
     expect(reissueMembershipCredential).not.toHaveBeenCalled();
+
+    wrapper.unmount();
+  });
+
+  it('routes a steward → Member change through the reverse rotation (#872)', async () => {
+    demoteSteward.mockClear();
+    const wrapper = mount(ChangeRoleModal, {
+      props: { show: true, memberName: 'Kahu', memberAid: 'DMEMBER', currentRole: 'Founding Member' },
+      global: { stubs: { teleport: true } },
+    });
+
+    await wrapper.find('input[value="Member"]').setValue();
+    const confirm = wrapper.findAll('button').find((b) => b.text() === 'Confirm');
+    await confirm!.trigger('click');
+    await flushPromises();
+
+    // A current steward moved to a non-steward role is a demotion: the reverse
+    // rotation runs, never a plain role-history re-issue.
+    expect(demoteSteward).toHaveBeenCalledWith('DMEMBER', 'Member', expect.anything());
+    expect(reissueMembershipCredential).not.toHaveBeenCalled();
+    expect(upgradeMemberToSteward).not.toHaveBeenCalled();
 
     wrapper.unmount();
   });

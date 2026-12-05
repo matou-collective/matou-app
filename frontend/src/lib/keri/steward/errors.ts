@@ -46,6 +46,19 @@ export class NotSignerYet extends StewardRefusal {
   }
 }
 
+/**
+ * A pending rotation the steward chose to cancel (idss ADR 0311 d.13, #872):
+ * the promotion was aborted during the between-rounds wait, before round 2
+ * committed. Not a failure — the group is simply left at its pre-round-2 key
+ * state. Callers catch this to report "cancelled" rather than an error.
+ */
+export class RotationCancelled extends Error {
+  constructor(detail = 'promotion cancelled before it completed') {
+    super(detail);
+    this.name = new.target.name;
+  }
+}
+
 /** What to show a user for a failed steward act: a refusal's plain words, else the error text. */
 export function userFacingMessage(err: unknown): string {
   if (err instanceof StewardRefusal) return err.userMessage;
