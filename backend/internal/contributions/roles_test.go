@@ -58,6 +58,34 @@ func TestMapKERIRole_Administrator(t *testing.T) {
 	}
 }
 
+// TestMapKERIRole_SlugIsTheCarrier pins the guard idss#1956 / ADR 0311 §3.4
+// needs: a role resolves from the built-in credential's fixed SLUG, never from a
+// display name the community renames freely and never from the `role` string
+// IDSS is deleting. The slug match is exact and case-sensitive, so a community
+// that renames its Administrator credential (e.g. to "Rangatira") cannot change
+// the resolved role — the display name never reaches MapKERIRole; only the
+// unchanging slug `administrator` does.
+func TestMapKERIRole_SlugIsTheCarrier(t *testing.T) {
+	// The lowercase slug is the carrier → the founding-member bundle.
+	if !HasRole(MapKERIRole(KERIRoleAdministrator), RoleFoundingMember) {
+		t.Errorf("the slug %q must resolve to the founding-member bundle", KERIRoleAdministrator)
+	}
+
+	// A display label — any case other than the exact slug — is NOT a carrier:
+	// a renamed Administrator shown as "Administrator", "Rangatira" or anything
+	// else falls through to plain member, so renaming the catalogue entry can
+	// never grant or revoke a role. Only the slug decides.
+	for _, displayName := range []string{"Administrator", "ADMINISTRATOR", "Rangatira", "Founding"} {
+		roles := MapKERIRole(displayName)
+		if HasRole(roles, RoleFoundingMember) {
+			t.Errorf("display name %q must not resolve to founding member (slug is the only carrier), got %v", displayName, roles)
+		}
+		if len(roles) != 1 || !HasRole(roles, RoleMember) {
+			t.Errorf("display name %q must fall through to plain member, got %v", displayName, roles)
+		}
+	}
+}
+
 func TestCanPerformAction_CreateContribution(t *testing.T) {
 	// Operations stewards can create any contribution
 	if !CanPerformAction([]Role{RoleOperationsSteward}, ActionCreateContribution) {

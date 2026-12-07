@@ -20,8 +20,9 @@
           Community-wide administration — roles, permissions and org details
         </p>
       </div>
-      <!-- Save changes belongs to the Roles section only (#398). Hidden on Data. -->
-      <div class="cs-actions" v-if="accessAllowed && section === 'roles'">
+      <!-- Save changes belongs to the Roles section only (#398). Hidden on Data
+           and on an IDSS backend, which has no Roles section (spec §3.3). -->
+      <div class="cs-actions" v-if="accessAllowed && section === 'roles' && !isIdssBackend">
         <button
           class="cs-btn primary"
           :disabled="!dirty || !store.canManageRoles || saving"
@@ -63,6 +64,13 @@
       <!-- Roles section (#398): the permission tables + org details. Kept
            mounted (v-show) so switching tabs never drops unsaved edits. -->
       <div v-show="section === 'roles'" class="cs-roles">
+      <!-- The RolePolicy / custom-role editor (the permission tables and the
+           add-a-role dialog) is hidden on an IDSS backend (ADR 0311 d.3, spec
+           §3.3): the community has exactly two roles from the two built-in
+           credentials, so there is no third list mapping credentials onto app
+           roles. Org details (below) stays. A Coa-only backend keeps the whole
+           editor. -->
+      <template v-if="!isIdssBackend">
       <q-banner
         v-if="!store.canManageRoles && !store.loading"
         class="bg-warning text-dark q-mb-md"
@@ -605,6 +613,7 @@
           </tbody>
         </q-markup-table>
       </section>
+      </template>
 
       <!-- Org settings: the org profile. Saving requires
            manage_community_settings server-side (the backend 403s otherwise). -->
@@ -744,6 +753,7 @@ import { computed, onMounted, ref, watch } from "vue";
 import { useQuasar } from "quasar";
 import { useRoute, useRouter } from "vue-router";
 import { useRolePolicyStore } from "src/stores/rolePolicy";
+import { useAppStore } from "src/stores/app";
 import { useTypesStore } from "src/stores/types";
 import type { RoleDef, RoleScope } from "src/lib/api/rolePolicy";
 import { checkCommunitySettingsAccess } from "src/lib/api/communitySettings";
@@ -754,7 +764,14 @@ const $q = useQuasar();
 const route = useRoute();
 const router = useRouter();
 const store = useRolePolicyStore();
+const appStore = useAppStore();
 const typesStore = useTypesStore();
+
+// On an IDSS backend the RolePolicy / custom-role editor is hidden (ADR 0311
+// d.3, spec §3.3): the community has exactly two roles from the two built-in
+// credentials, so there is no third list mapping credentials onto app roles.
+// A Coa-only backend keeps the whole editor. Every switch keys on this.
+const isIdssBackend = computed(() => appStore.isIdssBackend);
 
 // A feature's permission table renders only when that feature is on in the
 // build's kit (#621) — the same source the nav reads (KIT.features). The

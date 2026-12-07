@@ -61,6 +61,50 @@ export interface DescriptorSchema {
   oobi: string;
 }
 
+/**
+ * A catalogue credential's appearance — the mark (a Lucide icon or a verified
+ * image) and a background swatch. The wallet already draws this look through the
+ * same renderer an issued credential's `a.display` uses (CredentialMark.vue), so
+ * the shape mirrors the look half of `CredentialDisplay`
+ * (`src/lib/credentialAppearance.ts`); the catalogue carries no per-holder name
+ * (that is the entry's `displayName`). Every field is optional — a built-in with
+ * no look drawn yet renders the seal.
+ */
+export interface CredentialLook {
+  /** kebab-case Lucide key. */
+  icon?: string;
+  /** `#rrggbb` background colour. */
+  background?: string;
+  /** A verified image mark, fixed by its content digest. */
+  image?: { url: string; digest: string };
+}
+
+/**
+ * One credential the community defines, read from the descriptor's `credentials`
+ * block (ADR 0311 d.6). It mirrors the control-plane definitions record (idss
+ * DDR 0217 r.10): a stable `slug`, the community's chosen `displayName`, a
+ * `description`, optional free-text `criteria`, the `look`, and the two flags
+ * that tell the built-ins apart and hide retired entries from new issuance.
+ */
+export interface CatalogueEntry {
+  /** Stable identity, fixed at first issue; `membership`/`administrator` for the built-ins. */
+  slug: string;
+  /** The community's chosen name, shown on cards and baked at issuance. */
+  displayName: string;
+  description: string;
+  /** Optional free text. */
+  criteria?: string;
+  look: CredentialLook;
+  /** True for the two built-ins (membership + administrator). */
+  builtin: boolean;
+  /** Retired credentials still render for existing holders; no new issuance. */
+  retired: boolean;
+}
+
+/** The two built-in credential slugs every IDSS community carries (ADR 0311 d.3). */
+export const MEMBERSHIP_SLUG = 'membership';
+export const ADMINISTRATOR_SLUG = 'administrator';
+
 /** The wallet's boot posture (ADR 0226 decision 5, ADR 0235). */
 export interface DescriptorBoot {
   gated: boolean;
@@ -107,6 +151,14 @@ export interface CommunityDescriptor {
   app?: DescriptorApp;
   /** Present only when any-sync is installed on the gateway. */
   anysync?: Record<string, unknown>;
+  /**
+   * The community's credential catalogue (ADR 0311 d.6), published beside
+   * `schemas` on an IDSS descriptor. Absent on every live IDSS community today
+   * (the gateway has not started writing it yet) and on every Coa-only
+   * descriptor; read the catalogue through {@link credentialCatalogue}, which
+   * seeds the built-ins when the block is absent.
+   */
+  credentials?: CatalogueEntry[];
 }
 
 /**
@@ -181,6 +233,17 @@ export function parseDescriptor(raw: unknown): CommunityDescriptor {
     schemas,
   };
 
+  // The credential catalogue (ADR 0311 d.6) is parsed defensively, like every
+  // other block: an absent `credentials` key leaves it undefined (the common
+  // case — no live gateway writes it yet), and unknown/extra entry fields are
+  // ignored. {@link credentialCatalogue} is what callers read; it seeds the
+  // built-ins when this is absent on an IDSS descriptor.
+  if (Array.isArray(raw.credentials)) {
+    descriptor.credentials = (raw.credentials as unknown[])
+      .filter(isRecord)
+      .map(parseCatalogueEntry);
+  }
+
   if (isRecord(raw.community)) {
     const c = raw.community;
     descriptor.community = {
@@ -234,6 +297,66 @@ export function parseDescriptor(raw: unknown): CommunityDescriptor {
   }
 
   return descriptor;
+}
+
+/** Parse one `credentials` entry defensively (unknown fields ignored). */
+function parseCatalogueEntry(raw: Record<string, unknown>): CatalogueEntry {
+  return {
+    slug: String(raw.slug ?? ''),
+    displayName: String(raw.displayName ?? ''),
+    description: String(raw.description ?? ''),
+    ...(typeof raw.criteria === 'string' ? { criteria: raw.criteria } : {}),
+    look: parseCredentialLook(raw.look),
+    builtin: raw.builtin === true,
+    retired: raw.retired === true,
+  };
+}
+
+/** Parse a catalogue entry's `look` block (same rules as an issued credential's
+ *  `a.display`: a half-specified image or a bad colour is dropped, not trusted). */
+function parseCredentialLook(raw: unknown): CredentialLook {
+  if (!isRecord(raw)) return {};
+  const look: CredentialLook = {};
+  if (typeof raw.icon === 'string' && raw.icon.trim() !== '') look.icon = raw.icon.trim();
+  if (typeof raw.background === 'string' && /^#[0-9a-fA-F]{6}$/.test(raw.background)) {
+    look.background = raw.background;
+  }
+  const img = raw.image;
+  if (
+    isRecord(img) &&
+    typeof img.url === 'string' &&
+    img.url !== '' &&
+    typeof img.digest === 'string' &&
+    img.digest !== ''
+  ) {
+    look.image = { url: img.url, digest: img.digest };
+  }
+  return look;
+}
+
+/** The two built-in catalogue entries, seeded when the descriptor publishes no
+ *  `credentials` block (ADR 0311 d.17 "no backfill": a live IDSS community
+ *  already holds membership + administrator under their default names, so the
+ *  app synthesises those two rather than showing an empty catalogue). */
+function builtinCatalogue(): CatalogueEntry[] {
+  return [
+    { slug: MEMBERSHIP_SLUG, displayName: 'Membership', description: '', look: {}, builtin: true, retired: false },
+    { slug: ADMINISTRATOR_SLUG, displayName: 'Administrator', description: '', look: {}, builtin: true, retired: false },
+  ];
+}
+
+/**
+ * The community's credential catalogue (ADR 0311 d.6). On an IDSS descriptor
+ * that publishes a `credentials` block, that block verbatim (the gateway's own
+ * record, built-ins included); on an IDSS descriptor without one — every live
+ * community today — the two built-ins seeded under their default names. A
+ * Coa-only descriptor has no gateway catalogue and yields an empty list: its app
+ * roles live in any-sync, not in a credential catalogue (§11).
+ */
+export function credentialCatalogue(d: CommunityDescriptor): CatalogueEntry[] {
+  if (d.credentials) return d.credentials;
+  if (d.backend_kind === BACKEND_KIND_IDSS) return builtinCatalogue();
+  return [];
 }
 
 /** True once any-sync is installed on the gateway (the content layer exists). */
