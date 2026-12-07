@@ -59,6 +59,40 @@ export class RotationCancelled extends Error {
   }
 }
 
+/**
+ * The steward door refused the signed act (idss ADR 0311 d.8). The gateway
+ * verifies the signature against the community group AID's CURRENT signing keys,
+ * so the most common honest refusal is a proof signed by a rotated-out signer —
+ * a former steward whose key is no longer in the group's key state. `message` is
+ * the gateway's own `{code, message}` sentence, shown to the steward verbatim so
+ * they learn WHY (acceptance: a refused proof is surfaced, never swallowed).
+ */
+export class DoorRefused extends StewardRefusal {
+  constructor(
+    readonly status: number,
+    readonly code: string,
+    gatewayMessage: string,
+  ) {
+    super(`steward door refused (HTTP ${status}, ${code}): ${gatewayMessage}`, gatewayMessage);
+  }
+}
+
+/**
+ * The steward door never answered — the challenge was not minted, the act POST
+ * threw (network down, DNS, CORS, abort), or the descriptor names no steward API
+ * url. Nothing was written; the act is retryable. Kept distinct from a refusal
+ * so a transient network blip is never mistaken for the gateway rejecting the
+ * steward.
+ */
+export class DoorUnreachable extends StewardRefusal {
+  constructor(detail: string) {
+    super(
+      `steward door unreachable: ${detail}`,
+      "Couldn't reach the community's steward service — try again in a moment.",
+    );
+  }
+}
+
 /** What to show a user for a failed steward act: a refusal's plain words, else the error text. */
 export function userFacingMessage(err: unknown): string {
   if (err instanceof StewardRefusal) return err.userMessage;

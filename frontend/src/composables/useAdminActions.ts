@@ -17,9 +17,10 @@ import { buildOobiCandidates } from 'src/lib/registrationResolve';
 import { BACKEND_URL, createOrUpdateProfile, getProfileById, grantStewardAdmin, initMemberProfiles, sendRegistrationApprovedNotification, removeMember as removeMemberAPI } from 'src/lib/api/client';
 import { resolveIssuingRegistry, resolveOrgRegistryId } from 'src/lib/keri/registry';
 import { pushHistoryWhenSigner } from 'src/lib/keri/steward/promotionHistory';
-import { findActiveIssuedCredentialSaid } from 'src/lib/keri/notifications';
+import { findActiveIssuedCredentialSaid, isCredentialRevoked, type WalletCredential } from 'src/lib/keri/notifications';
 import { secureStorage } from 'src/lib/secureStorage';
-import { NotJoined, RotationCancelled, userFacingMessage } from 'src/lib/keri/steward/errors';
+import { NotJoined, RotationCancelled, DoorRefused, userFacingMessage } from 'src/lib/keri/steward/errors';
+import { openDoor, ACCEPT_PATH, ROSTER_STATE_PATH, type RosterState } from 'src/lib/keri/steward/door';
 
 // Membership credential schema — the coa-shared Mātou fallback. An IDSS
 // community names its OWN Membership schema in the descriptor; every issuance
@@ -239,6 +240,273 @@ export function useAdminActions() {
   }
 
   /**
+   * Push an issued credential's bytes to the directory through the steward door
+   * (ADR 0311 d.7, spec §4.3). Every credential the app issues is pushed at
+   * issuance: the directory no longer refills from a steward unlocking a seat
+   * (this amends idss ADR 0291) — it refills from the issuing wallet's push and
+   * from sign-in presentations.
+   *
+   * Only on an IDSS backend: a Coa-only backend has no gateway/directory, so
+   * this is a no-op there. Best-effort and NON-FATAL in the spirit of
+   * `pushKelToAgent` — the credential is already minted and granted to the
+   * member, so a failed push surfaces a warning and is retried on the next act,
+   * NEVER fails the issuance (partial-issuance honesty, idss DDR 0217 r.5). The
+   * accept route is idempotent on SAID, so a re-push is a no-op on the gateway.
+   */
+  async function pushIssuedCredential(credentialSaid: string): Promise<void> {
+    let descriptor;
+    try {
+      descriptor = await getCommunityDescriptor();
+    } catch {
+      return; // no descriptor → cannot be an IDSS backend; nothing to push to
+    }
+    if (descriptor.backend_kind !== BACKEND_KIND_IDSS) return;
+
+    try {
+      const orgAid = await getOrgAidName();
+      const door = await openDoor({
+        apiUrl: descriptor.api_url ?? '',
+        aid: orgAid,
+        // The group AID signs with its CURRENT member key, resolved via
+        // identifiers().get() (a list() summary has no `group` keeper block, so
+        // the personal-AID getSigner cannot sign for a group AID).
+        sign: (message: string) => keriClient.signGroupMemberChallenge(orgAid, message),
+      });
+      const bytes = await keriClient.exportCredential(credentialSaid);
+      await door.post(ACCEPT_PATH, { said: credentialSaid, credential: bytes });
+      console.log('[AdminActions] Pushed issued credential to the directory:', credentialSaid);
+    } catch (err) {
+      // 409 is the directory already holding this SAID — idempotent success, not
+      // a failure (ADR 0311 d.7 guard; the app may re-push freely).
+      if (err instanceof DoorRefused && err.status === 409) {
+        console.log('[AdminActions] Credential already in the directory (idempotent):', credentialSaid);
+        return;
+      }
+      notifyApprovalWarning(
+        `Member credential issued, but it could not be published to the directory yet (${userFacingMessage(err)}). It will be retried on the next steward action.`,
+      );
+    }
+  }
+
+  /**
+   * Write a member's roster state (active | suspended | removed) through the
+   * steward door (ADR 0311 d.11, spec §6/§4.2). The gateway's doors are what
+   * enforce a suspension — the app has no notion of it beyond this write — so
+   * unlike {@link pushIssuedCredential} this is NOT best-effort: the write is
+   * the point of a suspend/re-admit/remove, so a failure THROWS and the caller
+   * reports a partial run (retryable), never swallows it.
+   *
+   * IDSS-only: a Coa-only backend has no gateway/roster to enforce a state
+   * (spec §11), so this resolves as a no-op there. Idempotent on the gateway, so
+   * a retried act that re-writes an already-held state converges.
+   */
+  async function writeRosterState(memberAid: string, state: RosterState): Promise<void> {
+    let descriptor;
+    try {
+      descriptor = await getCommunityDescriptor();
+    } catch {
+      return; // no descriptor → cannot be an IDSS backend; no roster to write
+    }
+    if (descriptor.backend_kind !== BACKEND_KIND_IDSS) return;
+
+    const orgAid = await getOrgAidName();
+    const door = await openDoor({
+      apiUrl: descriptor.api_url ?? '',
+      aid: orgAid,
+      // The group AID signs the challenge with its CURRENT member key (as the
+      // credential push does) — the standing check is key-state only, so a
+      // current signer of the group AID is a steward and nobody else opens it.
+      sign: (message: string) => keriClient.signGroupMemberChallenge(orgAid, message),
+    });
+    await door.post(ROSTER_STATE_PATH, { aid: memberAid, state });
+    console.log(`[AdminActions] Wrote roster state '${state}' for`, memberAid);
+  }
+
+  /**
+   * The SAID of the member's LIVE (non-revoked) Membership credential, or
+   * `null` when they genuinely hold none. Server-filtered on (issuee, schema)
+   * so it survives signify-ts's 25-row unfiltered-list cap, and revocation-aware
+   * so an ALREADY-revoked credential is never handed back as a revoke target (a
+   * second rev is rejected at the TEL).
+   *
+   * Crucially this FAILS CLOSED: a transient `credentials().list()` error
+   * PROPAGATES (the caller aborts and retries), it is NOT swallowed into a
+   * `null`. `findActiveIssuedCredentialSaid` fails OPEN by design — safe for
+   * issuance idempotency ("is it already issued?") but wrong here, where a null
+   * tells a suspend/remove to SKIP the revoke; a lookup failure must never be
+   * read as "nothing to revoke" and silently leave a live Membership behind.
+   */
+  async function findLiveMembershipSaid(
+    client: NonNullable<ReturnType<typeof keriClient.getSignifyClient>>,
+    memberAid: string,
+  ): Promise<string | null> {
+    const membershipSchema = await resolveMembershipSchema();
+    const creds = (await client.credentials().list({
+      filter: { '-a-i': memberAid, '-s': membershipSchema },
+      limit: 100,
+    })) as Array<{ sad: { d: string; s: string; a?: Record<string, unknown> }; status?: { et?: string; s?: string } }>;
+    const live = creds.find(
+      (c) =>
+        c.sad.s === membershipSchema &&
+        (c.sad.a?.i as string) === memberAid &&
+        !isCredentialRevoked(c as unknown as WalletCredential),
+    );
+    return live?.sad.d ?? null;
+  }
+
+  /**
+   * Reflect a member's roster state on their local CommunityProfile so the
+   * app's own member list renders it (DDR 0312 d.8: a suspended member draws
+   * struck-and-dashed) without waiting for a roster refresh. Best-effort and
+   * non-fatal — the authoritative state is the one written through the door;
+   * this is only the app's local mirror, so a failure is logged, never thrown.
+   */
+  async function reflectMembershipStatus(memberAid: string, status: RosterState): Promise<void> {
+    try {
+      const profileId = `CommunityProfile-${memberAid}`;
+      const existing = await getProfileById('CommunityProfile', profileId);
+      if (!existing) return; // nothing local to mirror onto
+      const existingData = (existing.data || {}) as Record<string, unknown>;
+      await createOrUpdateProfile(
+        'CommunityProfile',
+        { ...existingData, userAID: memberAid, membershipStatus: status },
+        { id: profileId },
+      );
+    } catch (err) {
+      console.warn('[AdminActions] Could not mirror membership status locally:', err);
+    }
+  }
+
+  /**
+   * Suspend a member (ADR 0311 d.11, spec §6; #869). A pair of acts, the
+   * reversible roster write first so a retry converges:
+   *   1. write `suspended` to the roster state through the door — the member's
+   *      doors close at the gateway;
+   *   2. revoke the member's Membership ACDC (TEL-anchored) so their held
+   *      credentials go dormant (DDR 0217 r.6).
+   * A partial run (state written, revoke failed) surfaces a warning and is
+   * retryable — the roster write is idempotent and the revoke converges, so the
+   * next attempt finishes the pair; it is never left half-done.
+   *
+   * IDSS-only: there is no roster to enforce a suspension on a Coa-only backend.
+   */
+  async function suspendMember(
+    memberAid: string,
+    onStep?: (step: string) => void,
+  ): Promise<boolean> {
+    if (isProcessing.value) {
+      console.warn('[AdminActions] Already processing an action');
+      return false;
+    }
+    isProcessing.value = true;
+    error.value = null;
+    let rosterWritten = false;
+    try {
+      const client = keriClient.getSignifyClient();
+      if (!client) throw new Error('Not connected to KERIA');
+      const descriptor = await getCommunityDescriptor().catch(() => null);
+      if (descriptor?.backend_kind !== BACKEND_KIND_IDSS) {
+        throw new Error('Suspend is only available on an IDSS community.');
+      }
+
+      // 1. The reversible leg first (spec §6 "irreversible-last").
+      onStep?.('Marking suspended...');
+      await writeRosterState(memberAid, 'suspended');
+      rosterWritten = true;
+
+      // 2. Revoke the Membership credential — held credentials go dormant.
+      onStep?.('Revoking membership credential...');
+      const orgAidPrefix = await getOrgAidName();
+      const said = await findLiveMembershipSaid(client, memberAid);
+      if (said) {
+        await keriClient.revokeCredential(orgAidPrefix, said);
+        console.log('[AdminActions] Membership credential revoked on suspend:', said);
+      } else {
+        // Already revoked (a repeat suspend) or never issued — nothing to
+        // revoke; the roster write above is the whole act. Converges on retry.
+        console.warn('[AdminActions] No live membership credential to revoke on suspend');
+      }
+
+      await reflectMembershipStatus(memberAid, 'suspended');
+      onStep?.('Complete');
+      lastAction.value = { type: 'suspend', success: true, registrationId: memberAid };
+      return true;
+    } catch (err) {
+      const msg = userFacingMessage(err);
+      console.error('[AdminActions] Suspend member failed:', err);
+      error.value = msg;
+      if (rosterWritten) {
+        notifyApprovalWarning(
+          `Member marked suspended on the roster, but revoking their membership did not complete (${msg}). It will be retried on the next steward action.`,
+        );
+      }
+      lastAction.value = { type: 'suspend', success: false, registrationId: memberAid };
+      return false;
+    } finally {
+      isProcessing.value = false;
+    }
+  }
+
+  /**
+   * Re-admit a suspended member (ADR 0311 d.11, spec §6; #869) — the inverse of
+   * {@link suspendMember}. Again the reversible roster write first:
+   *   1. write `active` to the roster state through the door;
+   *   2. issue a fresh Membership credential (role `member`) and push it to the
+   *      directory — reuses {@link reissueMembershipCredential}, which revokes
+   *      any live Membership and issues a new one, then pushes (spec §4.3).
+   * A partial run (state written, re-issue failed) surfaces a warning and is
+   * retryable.
+   *
+   * IDSS-only: re-admit has no meaning without a gateway roster (spec §11).
+   */
+  async function readmitMember(
+    memberAid: string,
+    onStep?: (step: string) => void,
+  ): Promise<boolean> {
+    if (isProcessing.value) {
+      console.warn('[AdminActions] Already processing an action');
+      return false;
+    }
+    isProcessing.value = true;
+    error.value = null;
+    let rosterWritten = false;
+    try {
+      const descriptor = await getCommunityDescriptor().catch(() => null);
+      if (descriptor?.backend_kind !== BACKEND_KIND_IDSS) {
+        throw new Error('Re-admit is only available on an IDSS community.');
+      }
+
+      // 1. The reversible leg first.
+      onStep?.('Marking active...');
+      await writeRosterState(memberAid, 'active');
+      rosterWritten = true;
+
+      // 2. Issue a fresh Membership (role member) + push to the directory.
+      onStep?.('Re-issuing membership credential...');
+      const reissued = await reissueMembershipCredential(memberAid, 'member', onStep);
+      if (!reissued) throw new Error('membership re-issue did not complete');
+
+      await reflectMembershipStatus(memberAid, 'active');
+      onStep?.('Complete');
+      lastAction.value = { type: 'readmit', success: true, registrationId: memberAid };
+      return true;
+    } catch (err) {
+      const msg = userFacingMessage(err);
+      console.error('[AdminActions] Re-admit member failed:', err);
+      error.value = msg;
+      if (rosterWritten) {
+        notifyApprovalWarning(
+          `Member marked active on the roster, but re-issuing their membership did not complete (${msg}). It will be retried on the next steward action.`,
+        );
+      }
+      lastAction.value = { type: 'readmit', success: false, registrationId: memberAid };
+      return false;
+    } finally {
+      isProcessing.value = false;
+    }
+  }
+
+  /**
    * Approve a registration and issue membership credential
    * @param registration - The registration to approve
    * @returns Success status
@@ -323,6 +591,11 @@ export function useAdminActions() {
           console.log(
             `[AdminActions] Membership credential ${existingCredentialSaid.slice(0, 12)}... already issued to ${registration.applicantAid.slice(0, 12)}... and profiles approved — treating as approved on another device`,
           );
+          // Re-push to the directory even on the already-approved no-op: if the
+          // device that issued failed its push, this is the "retried on the next
+          // steward action" path (ADR 0311 d.7). Idempotent on SAID, so a
+          // credential the directory already holds is a no-op on the gateway.
+          await pushIssuedCredential(existingCredentialSaid);
           await markAllApplicantNotificationsRead(registration.applicantAid);
           Notify.create({
             type: 'info',
@@ -536,6 +809,13 @@ export function useAdminActions() {
       // polling.
       await keriClient.pushKelToAgent(issuerAidName, registration.applicantAid);
 
+      // 6a-bis. Push the issued Membership credential to the directory through
+      //     the steward door (ADR 0311 d.7, spec §4.3). On an IDSS backend this
+      //     is what makes the approved member appear in the control-panel roster
+      //     without any seat; on a Coa-only backend it is a no-op. Best-effort:
+      //     a failed push warns and is retried later, never fails the approval.
+      await pushIssuedCredential(credentialSaid);
+
       // 6b. Update CommunityProfile with real credential SAID.
       //     The CommunityProfile was created in step 4 by initMemberProfiles with
       //     credentialSaid='pending'. It carries only the admin-managed membership
@@ -702,14 +982,26 @@ export function useAdminActions() {
     if (configResult.status !== 'configured') throw new Error('Org config not available');
     if (!configResult.config.registry?.id) throw new Error('Registry not found in org config');
     const membershipSchema = await resolveMembershipSchema();
-    const creds = await client.credentials().list();
-    const oldCred = creds.find(
-      (c: { sad: { s: string; a?: { i?: string } } }) =>
-        c.sad.s === membershipSchema && c.sad.a?.i === memberAid,
-    ) as { sad: { d: string; s: string; a?: Record<string, unknown> } } | undefined;
-    if (oldCred) {
-      await keriClient.revokeCredential(orgAid!.prefix, oldCred.sad.d);
-      console.log('[AdminActions] Old credential revoked:', oldCred.sad.d);
+    // Server-filtered on (issuee, schema) so the lookup survives an org agent
+    // holding more than signify-ts's 25-row unfiltered cap, and revocation-aware
+    // so an ALREADY-revoked credential (e.g. the member was suspended and this
+    // is the re-admit re-issue) is never re-revoked — a second `rev` is rejected
+    // at the TEL and would strand the act.
+    const creds = (await client.credentials().list({
+      filter: { '-a-i': memberAid, '-s': membershipSchema },
+      limit: 100,
+    })) as Array<{ sad: { d: string; s: string; a?: Record<string, unknown> }; status?: { et?: string; s?: string } }>;
+    const isMatch = (c: { sad: { s: string; a?: Record<string, unknown> } }) =>
+      c.sad.s === membershipSchema && (c.sad.a?.i as string) === memberAid;
+    const liveCred = creds.find((c) => isMatch(c) && !isCredentialRevoked(c as unknown as WalletCredential));
+    // Carry prior attributes from a live credential if there is one, else from
+    // the (revoked) prior credential — the member's name/email must survive.
+    const oldCred = liveCred ?? creds.find(isMatch);
+    if (liveCred) {
+      await keriClient.revokeCredential(orgAid!.prefix, liveCred.sad.d);
+      console.log('[AdminActions] Old credential revoked:', liveCred.sad.d);
+    } else if (oldCred) {
+      console.log('[AdminActions] Existing membership already revoked — issuing fresh without re-revoke');
     } else {
       console.warn('[AdminActions] No existing membership credential found to revoke');
     }
@@ -754,6 +1046,11 @@ export function useAdminActions() {
       `Role updated to ${newRole}`,
     );
     console.log('[AdminActions] New credential issued:', credResult.said);
+
+    // Push the re-issued credential to the directory through the steward door
+    // (ADR 0311 d.7, spec §4.3) so the directory reflects the member's new
+    // standing. IDSS-only and best-effort — a no-op on a Coa-only backend.
+    await pushIssuedCredential(credResult.said);
 
     // Update CommunityProfile with the new credential SAID + role. Read the
     // existing profile first (createOrUpdateProfile is full-replace) so display
@@ -1367,7 +1664,9 @@ export function useAdminActions() {
   /**
    * Remove a member: revoke their membership credential and soft-delete their profiles.
    * @param memberAid - The member's AID prefix
-   * @param credentialSaid - The member's credential SAID (optional; will search if omitted)
+   * @param credentialSaid - A hint at the member's credential SAID; the live
+   *   credential is resolved authoritatively from the agent, so this may be a
+   *   'pending' placeholder or an already-revoked SAID (a suspended member).
    * @param reason - Optional removal reason
    * @param onStep - Optional progress callback
    * @returns Success status
@@ -1394,32 +1693,26 @@ export function useAdminActions() {
       onStep?.('Resolving org identity...');
       const orgAidPrefix = await getOrgAidName();
 
-      // --- Step 2: Find and revoke the credential ---
+      // --- Step 2: Revoke the member's LIVE membership credential ---
+      // Resolved authoritatively from the agent (server-filtered on (issuee,
+      // schema), revocation-aware). The passed `credentialSaid` is only a hint:
+      // it can be a 'pending' placeholder (which a raw KERIA revoke turns into a
+      // GET /credentials/pending → 500), or — when the member was SUSPENDED
+      // first — point at an already-revoked credential. A second `rev` on a
+      // revoked credential is rejected at the TEL and would strand the removal
+      // before the soft-delete and the `removed` roster write. So revoke only a
+      // credential that is actually live, and skip cleanly when there is none.
       onStep?.('Revoking credential...');
-      let saidToRevoke = credentialSaid;
-
-      // A member's profile can carry a "pending" placeholder (written during
-      // approval, before the real SAID is issued/synced). Passing that to KERIA
-      // revoke triggers GET /credentials/pending → 500, so treat any non-SAID
-      // value as "unknown" and look the credential up by schema + subject AID.
-      if (!isLikelyCredentialSaid(saidToRevoke)) {
-        // Search for the member's credential by schema + subject AID
-        const membershipSchema = await resolveMembershipSchema();
-        const creds = await client.credentials().list();
-        const memberCred = creds.find(
-          (c: { sad: { s: string; a?: { i?: string } } }) =>
-            c.sad.s === membershipSchema && c.sad.a?.i === memberAid
+      const saidToRevoke = await findLiveMembershipSaid(client, memberAid);
+      if (saidToRevoke) {
+        await keriClient.revokeCredential(orgAidPrefix, saidToRevoke);
+        console.log('[AdminActions] Credential revoked:', saidToRevoke);
+      } else {
+        const hint = isLikelyCredentialSaid(credentialSaid) ? credentialSaid : 'placeholder';
+        console.log(
+          `[AdminActions] No live membership to revoke for ${memberAid} (hint: ${hint}) — already revoked or none; proceeding to soft-delete + roster`,
         );
-        if (memberCred) {
-          saidToRevoke = memberCred.sad.d;
-          console.log('[AdminActions] Found credential to revoke:', saidToRevoke);
-        } else {
-          throw new Error(`No membership credential found for member ${memberAid}. Cannot remove without revoking credential.`);
-        }
       }
-
-      await keriClient.revokeCredential(orgAidPrefix, saidToRevoke);
-      console.log('[AdminActions] Credential revoked:', saidToRevoke);
 
       // --- Step 3: Soft-delete profiles on the backend ---
       onStep?.('Removing member profiles...');
@@ -1428,6 +1721,20 @@ export function useAdminActions() {
         throw new Error(removeResult.error || 'Failed to remove member profiles');
       }
       console.log('[AdminActions] Member profiles removed for:', memberAid);
+
+      // --- Step 4 (IDSS): write the `removed` roster state through the door so
+      //     the directory stops listing the member (spec §6). Appended to the
+      //     existing remove shape; best-effort like the credential push — the
+      //     member is already revoked and soft-deleted, so a failed write warns
+      //     and is retried on the next steward action, never un-removes them.
+      onStep?.('Updating directory...');
+      try {
+        await writeRosterState(memberAid, 'removed');
+      } catch (doorErr) {
+        notifyApprovalWarning(
+          `Member removed, but the directory could not be updated yet (${userFacingMessage(doorErr)}). It will be retried on the next steward action.`,
+        );
+      }
 
       onStep?.('Complete');
       lastAction.value = {
@@ -1478,6 +1785,9 @@ export function useAdminActions() {
     pendingRotation: readonly(pendingRotationState),
     cancelRotation,
     reissueMembershipCredential,
+    pushIssuedCredential,
+    suspendMember,
+    readmitMember,
     runAdoptWitnesses,
     declineRegistration,
     sendMessageToApplicant,

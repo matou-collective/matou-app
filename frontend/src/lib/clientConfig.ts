@@ -22,6 +22,7 @@ import {
   membershipSchemaOobi as descriptorMembershipSchemaOobi,
   signinUrl as descriptorSigninUrl,
   recordedSpaces as descriptorRecordedSpaces,
+  credentialCatalogue as descriptorCredentialCatalogue,
   BACKEND_KIND_IDSS,
   type RecordedSpaces,
   type CommunityDescriptor,
@@ -32,6 +33,7 @@ import {
   type DescriptorSignin,
   type DescriptorStack,
   type DescriptorApp,
+  type CatalogueEntry,
 } from './descriptor';
 
 // Environment-based config URL selection
@@ -102,6 +104,10 @@ export interface ClientConfig {
   signin?: DescriptorSignin;
   stack?: DescriptorStack;
   app?: DescriptorApp;
+  // The credential catalogue block (ADR 0311 d.6). Read via
+  // getCredentialCatalogue(); absent on every live IDSS community and every
+  // Coa-only backend today.
+  credentials?: CatalogueEntry[];
 }
 
 interface CachedConfig {
@@ -331,6 +337,20 @@ export async function hasContentLayer(): Promise<boolean> {
 export async function getCommunityDescriptor(): Promise<CommunityDescriptor> {
   const config = await fetchClientConfig();
   return parseDescriptor(config);
+}
+
+/**
+ * The community's credential catalogue (ADR 0311 d.6), the single read every
+ * catalogue surface uses (the wallet cards, the issue picker, the invite preset,
+ * the roster cards). On an IDSS descriptor with a `credentials` block, that
+ * block; on one without, the two built-ins seeded under their default names; on
+ * a Coa-only backend, an empty list (app roles live in any-sync there). Cached
+ * beside {@link getCommunityDescriptor} via the config cache — a catalogue
+ * change the gateway republishes is reflected on the next uncached fetch.
+ */
+export async function getCredentialCatalogue(): Promise<CatalogueEntry[]> {
+  const config = await fetchClientConfig();
+  return descriptorCredentialCatalogue(parseDescriptor(config));
 }
 
 /**

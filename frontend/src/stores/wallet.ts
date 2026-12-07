@@ -9,6 +9,7 @@ import {
 } from 'src/lib/walletCredential';
 import { withLiveStanding } from 'src/lib/keri/communityStanding';
 import { syncCredentials } from 'src/lib/api/client';
+import { getMembershipSchemaSaid } from 'src/lib/clientConfig';
 
 // --- Types ---
 
@@ -172,7 +173,15 @@ export const useWalletStore = defineStore('wallet', () => {
   async function syncRoleCredentialsToBackend(): Promise<void> {
     const myAid = identityStore.currentAID?.prefix;
     if (!myAid) return;
-    const toSync = roleCredentialsForBackendSync(credentials.value, myAid);
+    // The membership schema lets a role-less Membership (once idss#1956 deletes
+    // the `role` string) still resolve to plain member by its schema (§3.4).
+    let membershipSchemaSaid: string | undefined;
+    try {
+      membershipSchemaSaid = await getMembershipSchemaSaid();
+    } catch {
+      // No descriptor available — fall back to role-string resolution only.
+    }
+    const toSync = roleCredentialsForBackendSync(credentials.value, myAid, membershipSchemaSaid);
     if (toSync.length === 0) return;
     try {
       await syncCredentials({ userAid: myAid, credentials: toSync });

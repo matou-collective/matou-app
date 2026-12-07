@@ -12,6 +12,7 @@
  */
 
 import { parseCredentialDisplay, type CredentialDisplay } from 'src/lib/credentialAppearance';
+import { ADMINISTRATOR_SLUG } from 'src/lib/descriptor';
 
 export interface WalletCredential {
   said: string;
@@ -109,6 +110,46 @@ export interface BackendSyncCredential {
 }
 
 /**
+ * The backend role string a held credential grants, resolved from its catalogue
+ * slug rather than the `role` attribute IDSS is deleting (idss#1956; ADR 0311
+ * §3.4).
+ *
+ * On an IDSS community the two app roles derive from the two built-in
+ * credentials, keyed on the SLUG, never a display name (the community renames
+ * freely) and never the `role` string:
+ *   - holding **Administrator** (the committee slug `administrator`) → founding
+ *     member — synced as `administrator`, which MapKERIRole resolves to the
+ *     founding-member bundle on the backend;
+ *   - holding **Membership** (no committee slug; the community's Membership
+ *     schema) → member.
+ * Every other catalogue credential opens a service door (DDR 0273) and grants no
+ * app role, so it resolves to `''`.
+ *
+ * A Coa-only credential carries its `role` string and no committee slug, so it
+ * resolves to that string unchanged (§11); an IDSS Membership keeps resolving
+ * from its `role` string too until idss#1956 deletes it, after which the
+ * membership-schema match supplies plain member.
+ */
+export function syncRoleForCredential(
+  cred: Pick<WalletCredential, 'committee' | 'role' | 'schemaSaid'>,
+  membershipSchemaSaid?: string,
+): string {
+  const slug = (cred.committee ?? '').trim();
+  if (slug) {
+    // A committee-schema credential: Administrator is the one that carries an
+    // app role; every other (finance, cultural, …) is a service-door key.
+    return slug === ADMINISTRATOR_SLUG ? ADMINISTRATOR_SLUG : '';
+  }
+  // No committee slug → a Membership-kind credential. Its `role` string still
+  // carries the role on Coa-only and on IDSS until idss#1956 deletes it; once
+  // deleted, a Membership of the community's own schema resolves to plain member.
+  const role = (cred.role ?? '').trim();
+  if (role) return role;
+  if (membershipSchemaSaid && cred.schemaSaid === membershipSchemaSaid) return 'member';
+  return '';
+}
+
+/**
  * The role-bearing credentials a member holds on their own AID, shaped for the
  * backend sync endpoint.
  *
@@ -116,29 +157,35 @@ export interface BackendSyncCredential {
  * (CredentialRoleLookup, #739). That cache is populated only from credentials
  * the frontend syncs, or from the community credential tree — which a member
  * cannot read while their any-sync ACL lacks the read key. So a received
- * Operations Steward credential that shows in the wallet (read straight from
- * KERIA) never reached the cache, and the member stayed "insufficient
- * permissions" (#744). Syncing every held role credential from the wallet
- * closes that gap, so a received steward credential upgrades the effective role
- * even while the profile/credential trees lag.
+ * Operations Steward / Administrator credential that shows in the wallet (read
+ * straight from KERIA) never reached the cache, and the member stayed
+ * "insufficient permissions" (#744). Syncing every held role credential from the
+ * wallet closes that gap, so a received steward credential upgrades the
+ * effective role even while the profile/credential trees lag.
  *
- * Only self-held role credentials carry an RBAC role, so credentials issued to
- * someone else and non-role credentials (endorsements, event attendance) are
- * left out; a revoked credential must not re-grant a role, so it is skipped too.
+ * The role each credential grants is resolved by {@link syncRoleForCredential}
+ * (schema + catalogue slug), not read from the `role` attribute, so a received
+ * Administrator still upgrades the holder even once IDSS deletes `role`. A
+ * credential that grants no app role (someone else's, a service-door key, an
+ * endorsement/event credential) is left out; a revoked credential must not
+ * re-grant a role, so it is skipped too.
  */
 export function roleCredentialsForBackendSync(
   creds: readonly WalletCredential[],
   myAid: string,
+  membershipSchemaSaid?: string,
 ): BackendSyncCredential[] {
   if (!myAid) return [];
   return creds
-    .filter((c) => !!c.role && c.issueeAid === myAid && !isRevokedStatus(c.status))
-    .map((c) => ({
-      said: c.said,
-      issuer: c.issuerAid,
-      recipient: c.issueeAid,
-      schema: c.schemaSaid,
-      data: { communityName: c.communityName, role: c.role, joinedAt: c.joinedAt },
+    .filter((c) => c.issueeAid === myAid && !isRevokedStatus(c.status))
+    .map((c) => ({ cred: c, role: syncRoleForCredential(c, membershipSchemaSaid) }))
+    .filter(({ role }) => !!role)
+    .map(({ cred, role }) => ({
+      said: cred.said,
+      issuer: cred.issuerAid,
+      recipient: cred.issueeAid,
+      schema: cred.schemaSaid,
+      data: { communityName: cred.communityName, role, joinedAt: cred.joinedAt },
     }));
 }
 
