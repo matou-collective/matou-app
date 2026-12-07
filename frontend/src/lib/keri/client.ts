@@ -905,6 +905,32 @@ export class KERIClient {
     return (await keeper.sign(signify.b(raw))) as unknown as string[];
   }
 
+  /**
+   * Sign a door-bound UTF-8 message with the community GROUP AID's current
+   * member key (steward door, #867). Resolves the FULL group HabState via
+   * identifiers().get() — a identifiers().list() SUMMARY carries no `group`
+   * keeper block, so manager.get() on it throws 'No algo specified' and can
+   * never build the group keeper (that is why the personal-AID `getSigner`
+   * cannot sign for a group AID). Signs NON-indexed (Cigar, code "0B") — the
+   * same single-qb64 shape the sign-in and spaces doors post — so the gateway
+   * verifies it against the group AID's current signing keys (the standing check
+   * is key-state only: a current signer is a steward).
+   */
+  async signGroupMemberChallenge(groupPrefix: string, message: string): Promise<string> {
+    if (!this.client) throw new Error('Not initialized');
+    await this.ensureConnected();
+    const signify = await import('signify-ts');
+    const hab = await this.client.identifiers().get(groupPrefix);
+    const keeper = this.client.manager!.get(hab);
+    // indexed=false → Cigar[], mirroring signChallenge for a personal AID.
+    const sigs = await keeper.sign(signify.b(message), false);
+    const first = Array.isArray(sigs) ? sigs[0] : undefined;
+    const qb64 =
+      typeof first === 'string' ? first : (first as { qb64?: string } | undefined)?.qb64;
+    if (!qb64) throw new Error('Failed to produce group-member door signature');
+    return qb64;
+  }
+
   /** Group signing keys, latest establishment sn, and our member's current key. */
   async groupKeyState(groupPrefix: string): Promise<{ k: string[]; latestEstSn: number; memberKey: string }> {
     if (!this.client) throw new Error('Not initialized');
