@@ -384,6 +384,68 @@
             </button>
           </div>
 
+          <!-- Footer: Membership roster status (IDSS only — suspend / re-admit, spec §6) -->
+          <div
+            v-if="profileStatus === 'approved' && props.canManageStatus"
+            class="modal-footer p-4 border-t border-border"
+          >
+            <div class="flex items-center justify-between mb-3">
+              <h5 class="field-label mb-0">Membership status</h5>
+              <span
+                class="text-xs px-2 py-0.5 rounded-full"
+                :class="props.membershipStatus === 'suspended'
+                  ? 'bg-destructive/15 text-destructive'
+                  : 'bg-primary/15 text-primary'"
+              >
+                {{ props.membershipStatus === 'suspended' ? 'Suspended' : 'Active' }}
+              </span>
+            </div>
+
+            <!-- Suspended → offer re-admit -->
+            <div v-if="props.membershipStatus === 'suspended'">
+              <p class="text-xs text-[color:var(--matou-text-secondary)] mb-3">
+                This member is suspended — their doors are closed and their credentials are dormant.
+                Re-admitting issues a fresh membership and reopens their access.
+              </p>
+              <button
+                @click="handleReadmit"
+                class="w-full px-4 py-2.5 text-sm rounded-lg bg-primary/10 text-primary hover:bg-primary/20 transition-colors"
+                :disabled="props.isUpdatingStatus"
+              >
+                <Loader2 v-if="props.isUpdatingStatus" class="w-4 h-4 inline mr-2 animate-spin" />
+                Re-admit member
+              </button>
+            </div>
+
+            <!-- Active → offer suspend (with confirm) -->
+            <div v-else>
+              <div v-if="showSuspendConfirm" class="flex items-center gap-3">
+                <button
+                  @click="showSuspendConfirm = false"
+                  class="flex-1 px-4 py-2.5 text-sm rounded-lg border border-border hover:bg-secondary transition-colors"
+                  :disabled="props.isUpdatingStatus"
+                >
+                  Cancel
+                </button>
+                <button
+                  @click="handleSuspend"
+                  class="flex-1 px-4 py-2.5 text-sm rounded-lg bg-destructive text-white hover:bg-destructive/90 transition-colors"
+                  :disabled="props.isUpdatingStatus"
+                >
+                  <Loader2 v-if="props.isUpdatingStatus" class="w-4 h-4 inline mr-2 animate-spin" />
+                  Confirm Suspend
+                </button>
+              </div>
+              <button
+                v-else
+                @click="showSuspendConfirm = true"
+                class="w-full px-4 py-2.5 text-sm rounded-lg bg-destructive/10 text-destructive hover:bg-destructive/20 transition-colors"
+              >
+                Suspend member
+              </button>
+            </div>
+          </div>
+
           <!-- Footer: Approved member actions (remove) -->
           <div v-if="profileStatus === 'approved' && props.canRemoveMember" class="modal-footer p-4 border-t border-border">
             <!-- Remove reason textarea -->
@@ -513,6 +575,12 @@ interface Props {
   canChangeRole?: boolean;
   canRemoveMember?: boolean;
   isRemoving?: boolean;
+  /** Steward may suspend / re-admit this member (IDSS backend only, spec §6). */
+  canManageStatus?: boolean;
+  /** The member's current roster standing — gates Suspend vs Re-admit. */
+  membershipStatus?: 'active' | 'suspended';
+  /** A suspend / re-admit act is in flight. */
+  isUpdatingStatus?: boolean;
   /** Why this steward cannot approve yet (not joined / behind / registry not adopted); null = can approve. */
   stewardBlockedReason?: string | null;
 }
@@ -533,6 +601,9 @@ const props = withDefaults(defineProps<Props>(), {
   canChangeRole: false,
   canRemoveMember: false,
   isRemoving: false,
+  canManageStatus: false,
+  membershipStatus: 'active',
+  isUpdatingStatus: false,
   stewardBlockedReason: null,
 });
 
@@ -544,6 +615,8 @@ const emit = defineEmits<{
   (e: 'mark-attended'): void;
   (e: 'role-updated', role: string): void;
   (e: 'remove', aid: string, reason?: string): void;
+  (e: 'suspend', aid: string): void;
+  (e: 'readmit', aid: string): void;
 }>();
 
 const memberRole = computed(() => (props.communityProfile?.role as string) || '');
@@ -659,6 +732,9 @@ const endorseMessage = ref('');
 const showRemoveConfirm = ref(false);
 const removeReason = ref('');
 
+// Suspend / re-admit confirmation (IDSS roster state, spec §6)
+const showSuspendConfirm = ref(false);
+
 function formatEndorsementDate(dateStr: string): string {
   const date = new Date(dateStr);
   const now = new Date();
@@ -696,6 +772,7 @@ watch(() => props.show, (isOpen) => {
     showChangeRole.value = false;
     showRemoveConfirm.value = false;
     removeReason.value = '';
+    showSuspendConfirm.value = false;
   }
 });
 
@@ -813,6 +890,17 @@ function handleRemove() {
   if (aid) {
     emit('remove', aid, removeReason.value || undefined);
   }
+}
+
+function handleSuspend() {
+  const aid = profileAid.value;
+  if (aid) emit('suspend', aid);
+  showSuspendConfirm.value = false;
+}
+
+function handleReadmit() {
+  const aid = profileAid.value;
+  if (aid) emit('readmit', aid);
 }
 </script>
 
