@@ -368,6 +368,22 @@
             </div>
           </div>
 
+          <!-- Manage credentials (issue any catalogue credential / revoke one):
+               steward + IDSS only, for an approved member (spec §5). -->
+          <div
+            v-if="profileStatus === 'approved' && props.isSteward && isIdssBackend"
+            class="modal-footer p-4 border-t border-border"
+          >
+            <button
+              data-test="manage-credentials-btn"
+              @click="showManageCredentials = true"
+              class="w-full px-4 py-2.5 text-sm rounded-lg border border-border hover:bg-secondary transition-colors flex items-center justify-center gap-2"
+            >
+              <BadgeCheck class="w-4 h-4" />
+              Manage credentials
+            </button>
+          </div>
+
           <!-- Footer: Membership roster status (IDSS only — suspend / re-admit, spec §6) -->
           <div
             v-if="profileStatus === 'approved' && props.canManageStatus"
@@ -487,11 +503,20 @@
     @close="showChangeRole = false"
     @role-updated="handleRoleUpdated"
   />
+
+  <!-- Manage Credentials Modal (issue any catalogue credential / revoke one, §5) -->
+  <ManageCredentialsModal
+    :show="showManageCredentials"
+    :memberName="profileName"
+    :memberAid="profileAid"
+    @close="showManageCredentials = false"
+    @changed="handleCredentialsChanged"
+  />
 </template>
 
 <script setup lang="ts">
 import { ref, computed, watch } from 'vue';
-import { X, Check, Copy, Loader2, ThumbsUp, CalendarCheck, Pencil } from 'lucide-vue-next';
+import { X, Check, Copy, Loader2, ThumbsUp, CalendarCheck, Pencil, BadgeCheck } from 'lucide-vue-next';
 import type { PendingRegistration } from 'src/composables/useRegistrationPolling';
 import { getFileUrl } from 'src/lib/api/client';
 import { PARTICIPATION_INTERESTS } from 'stores/onboarding';
@@ -499,8 +524,11 @@ import type { CustomAnswer } from 'src/kit/profile';
 import { KIT } from 'src/generated/kit';
 import { needsSession, requiredEndorsements } from 'src/kit/approval';
 import ChangeRoleModal from 'src/components/dashboard/ChangeRoleModal.vue';
+import ManageCredentialsModal from 'src/components/dashboard/ManageCredentialsModal.vue';
 import TypedDisplay from 'src/components/profiles/TypedDisplay.vue';
 import { useTypesStore } from 'stores/types';
+import { useAppStore } from 'stores/app';
+import { storeToRefs } from 'pinia';
 
 // SharedProfile fields this modal already renders itself; the rest of the
 // schema's non-core fields are surfaced generically via TypedDisplay.
@@ -593,6 +621,13 @@ const emit = defineEmits<{
 
 const memberRole = computed(() => (props.communityProfile?.role as string) || '');
 const showChangeRole = ref(false);
+const showManageCredentials = ref(false);
+const { isIdssBackend } = storeToRefs(useAppStore());
+
+function handleCredentialsChanged() {
+  // A credential was issued/revoked — tell the dashboard to refresh its view.
+  emit('role-updated', memberRole.value);
+}
 
 const typesStore = useTypesStore();
 

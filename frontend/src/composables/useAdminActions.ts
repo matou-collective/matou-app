@@ -9,8 +9,15 @@ import { isLikelyCredentialSaid } from 'src/lib/keri/said';
 import { useIdentityStore } from 'stores/identity';
 import { useProfilesStore } from 'stores/profiles';
 import { fetchOrgConfig } from 'src/api/config';
-import { getCommunityDescriptor, getMembershipSchemaSaid } from 'src/lib/clientConfig';
-import { BACKEND_KIND_IDSS } from 'src/lib/descriptor';
+import { getCommunityDescriptor, getMembershipSchemaSaid, getCredentialCatalogue } from 'src/lib/clientConfig';
+import { BACKEND_KIND_IDSS, ADMINISTRATOR_SLUG, MEMBERSHIP_SLUG } from 'src/lib/descriptor';
+import { IDSS_STEWARD_APP_ROLE } from 'src/lib/spaces/steward';
+import {
+  REVOKE_CHECK_PATH,
+  readFloorAnswer,
+  resolveCatalogueSchema,
+  buildCatalogueAttributes,
+} from 'src/lib/keri/steward/catalogueIssue';
 import { buildMembershipAttributes, type MembershipBackend } from 'src/lib/membershipAttributes';
 import type { PendingRegistration } from './useRegistrationPolling';
 import { buildOobiCandidates } from 'src/lib/registrationResolve';
@@ -213,6 +220,27 @@ export function useAdminActions() {
    * NEVER fails the issuance (partial-issuance honesty, idss DDR 0217 r.5). The
    * accept route is idempotent on SAID, so a re-push is a no-op on the gateway.
    */
+  /**
+   * Open the steward door for one act, signed with the community group AID's
+   * CURRENT member key (spec §4). The single writer the app has to the gateway's
+   * directory / catalogue / roster on an IDSS backend — every act (push at
+   * issuance, the last-Administrator floor ask, the catalogue writes) opens its
+   * own door. Throws `NotJoined` when this wallet holds no group signer key and
+   * `DoorUnreachable` when the descriptor names no steward API url; the caller
+   * resolves the org AID first so a non-steward is turned away before signing.
+   */
+  async function openStewardDoor(apiUrl: string) {
+    const orgAid = await getOrgAidName();
+    return openDoor({
+      apiUrl: apiUrl ?? '',
+      aid: orgAid,
+      // The group AID signs with its CURRENT member key, resolved via
+      // identifiers().get() (a list() summary has no `group` keeper block, so
+      // the personal-AID getSigner cannot sign for a group AID).
+      sign: (message: string) => keriClient.signGroupMemberChallenge(orgAid, message),
+    });
+  }
+
   async function pushIssuedCredential(credentialSaid: string): Promise<void> {
     let descriptor;
     try {
@@ -223,15 +251,7 @@ export function useAdminActions() {
     if (descriptor.backend_kind !== BACKEND_KIND_IDSS) return;
 
     try {
-      const orgAid = await getOrgAidName();
-      const door = await openDoor({
-        apiUrl: descriptor.api_url ?? '',
-        aid: orgAid,
-        // The group AID signs with its CURRENT member key, resolved via
-        // identifiers().get() (a list() summary has no `group` keeper block, so
-        // the personal-AID getSigner cannot sign for a group AID).
-        sign: (message: string) => keriClient.signGroupMemberChallenge(orgAid, message),
-      });
+      const door = await openStewardDoor(descriptor.api_url ?? '');
       const bytes = await keriClient.exportCredential(credentialSaid);
       await door.post(ACCEPT_PATH, { said: credentialSaid, credential: bytes });
       console.log('[AdminActions] Pushed issued credential to the directory:', credentialSaid);
@@ -246,6 +266,273 @@ export function useAdminActions() {
         `Member credential issued, but it could not be published to the directory yet (${userFacingMessage(err)}). It will be retried on the next steward action.`,
       );
     }
+  }
+
+  /**
+   * Issue ANY catalogue credential `slug` to member `aid` (ADR 0311 d.9/d.10,
+   * spec §5.1). Issue is no longer Membership-only: a steward may issue every
+   * offerable catalogue entry. This is the existing signify issue path
+   * generalised over the catalogue — read the entry, resolve its schema, bake
+   * the catalogue's CURRENT displayName/look into the issued ACDC (ADR 0311 d.4:
+   * a later rename reaches later issuances only), issue, and push to the
+   * directory (§4.3).
+   *
+   * Two built-ins are special-cased:
+   *   - Administrator is issued through the steward-promotion ceremony, NOT as a
+   *     plain ACDC (spec §5.2: on IDSS, promoting to founding member issues
+   *     Administrator AND runs the multisig promotion — one ceremony). So the
+   *     picker's Administrator entry routes to `upgradeMemberToSteward`.
+   *   - Membership keeps its closed IDSS attribute body (`buildMembershipAttributes`).
+   *
+   * A retired entry is refused (the picker should not offer it; this is the
+   * belt-and-braces guard). A community credential with no published schema is
+   * refused with a clear message rather than issued under a guessed schema — the
+   * schema is the idss-settled open contract point (spec §5.1).
+   */
+  async function issueCatalogueCredential(params: {
+    slug: string;
+    memberAid: string;
+    subject?: { name?: string; email?: string; preferredUsername?: string };
+  }): Promise<boolean> {
+    const { slug, memberAid, subject } = params;
+    // Administrator is a ceremony, not a plain issue (spec §5.2).
+    if (slug === ADMINISTRATOR_SLUG) {
+      return upgradeMemberToSteward(memberAid, IDSS_STEWARD_APP_ROLE);
+    }
+    if (isProcessing.value) {
+      console.warn('[AdminActions] Already processing an action');
+      return false;
+    }
+    isProcessing.value = true;
+    error.value = null;
+    try {
+      const client = keriClient.getSignifyClient();
+      if (!client) throw new Error('Not connected to KERIA');
+
+      const descriptor = await getCommunityDescriptor();
+      const catalogue = await getCredentialCatalogue();
+      const entry = catalogue.find((e) => e.slug === slug);
+      if (!entry) throw new Error(`No catalogue credential "${slug}" to issue.`);
+      if (entry.retired) {
+        throw new Error(`"${entry.displayName}" is retired and can no longer be issued to new holders.`);
+      }
+
+      processingStep.value = `Issuing ${entry.displayName}...`;
+      const orgAidPrefix = await getOrgAidName();
+      const aids = await client.identifiers().list();
+      const orgAid = aids.aids?.find((a: { prefix: string }) => a.prefix === orgAidPrefix);
+      const orgName = orgAid?.name;
+      if (!orgName) throw new Error('Could not find org AID name');
+
+      // Ensure KERIA can resolve the member (needed to grant them the ACDC).
+      const cesrUrl = keriClient.getCesrUrl();
+      if (cesrUrl) {
+        await keriClient.resolveOOBI(`${cesrUrl}/oobi/${memberAid}`, undefined, 30000);
+      }
+
+      const membershipSchema = await resolveMembershipSchema();
+      const schema = resolveCatalogueSchema(slug, descriptor.schemas, membershipSchema);
+      if (!schema) {
+        throw new Error(
+          `"${entry.displayName}" has no published schema yet — it cannot be issued until the community publishes one.`,
+        );
+      }
+
+      const backend = await resolveMembershipBackend();
+      const communityName = backend.kind === 'idss' ? backend.communityName : 'MATOU';
+      // Membership keeps its closed IDSS body; every other catalogue credential
+      // bakes the catalogue's current name/look (spec §5.1).
+      const attributes =
+        slug === MEMBERSHIP_SLUG
+          ? buildMembershipAttributes(
+              backend,
+              {
+                aid: memberAid,
+                name: subject?.name,
+                email: subject?.email,
+                preferredUsername: subject?.preferredUsername,
+              },
+              'Member',
+            )
+          : buildCatalogueAttributes(entry, communityName);
+
+      const orgRegistryId = await resolveIssuingRegistry(orgName);
+      const credResult = await keriClient.issueCredential(
+        orgName,
+        orgRegistryId,
+        schema,
+        memberAid,
+        attributes,
+        `Issued ${entry.displayName}`,
+      );
+      console.log('[AdminActions] Catalogue credential issued:', slug, credResult.said);
+
+      // Push the issued credential to the directory through the steward door
+      // (ADR 0311 d.7, spec §4.3). Best-effort and non-fatal — a no-op on a
+      // Coa-only backend.
+      await pushIssuedCredential(credResult.said);
+
+      lastAction.value = { type: 'issue', success: true, registrationId: memberAid };
+      return true;
+    } catch (err) {
+      error.value = userFacingMessage(err);
+      console.error('[AdminActions] issueCatalogueCredential failed:', err);
+      lastAction.value = { type: 'issue', success: false, registrationId: memberAid };
+      return false;
+    } finally {
+      isProcessing.value = false;
+      processingStep.value = '';
+    }
+  }
+
+  /** The outcome of a single-credential revoke (spec §5.3). */
+  type RevokeOutcome =
+    | { outcome: 'revoked' }
+    /** The gateway's last-Administrator floor refused — nothing was signed. */
+    | { outcome: 'floor'; message: string }
+    | { outcome: 'error'; message: string };
+
+  /**
+   * Revoke ONE credential a member holds (spec §5.3) — not "remove the member";
+   * membership stands. The existing TEL-anchored revoke path, but ADR 0311 d.11
+   * adds a gate BEFORE signing a revoke of the **Administrator** credential:
+   *
+   *   - Ask the last-Administrator floor through the door
+   *     (`POST /credentials/revoke/check`). The gateway answers "ok" or "last
+   *     one"; the app holds no copy of the floor ("one answer for every wallet").
+   *   - On "last one" — or ANY non-"ok" answer, including an unreachable door —
+   *     the app REFUSES and shows the gateway's reason; nothing is signed. The
+   *     floor ask is non-skippable: a non-"ok" answer is NEVER "proceed" (the
+   *     ticket's load-bearing guard, pinned by a unit test).
+   *   - On "ok", sign the revoke, then re-push the (now revoked) credential state
+   *     to the directory through the door so the directory reflects the drop.
+   *
+   * The floor check applies to the Administrator slug specifically; revoking any
+   * other catalogue credential needs no floor ask. A revoked Administrator drops
+   * the holder to member — the backend role resolution reads the live credential
+   * standing (spec §3.4), so the app re-reads the roster after a revoke.
+   */
+  async function revokeCatalogueCredential(params: {
+    slug: string;
+    said: string;
+    memberAid: string;
+  }): Promise<RevokeOutcome> {
+    const { slug, said, memberAid } = params;
+    if (isProcessing.value) {
+      console.warn('[AdminActions] Already processing an action');
+      return { outcome: 'error', message: 'Another action is already in progress.' };
+    }
+    isProcessing.value = true;
+    error.value = null;
+    try {
+      const client = keriClient.getSignifyClient();
+      if (!client) throw new Error('Not connected to KERIA');
+      const orgAidPrefix = await getOrgAidName();
+
+      // --- The last-Administrator floor ask, BEFORE anything is signed ---
+      if (slug === ADMINISTRATOR_SLUG) {
+        processingStep.value = 'Checking the last-Administrator floor...';
+        let answer;
+        try {
+          const descriptor = await getCommunityDescriptor();
+          const door = await openStewardDoor(descriptor.api_url ?? '');
+          const resp = await door.post(REVOKE_CHECK_PATH, { slug, said, holder: memberAid });
+          answer = readFloorAnswer(resp);
+        } catch (err) {
+          // An unreachable / refusing door is treated as REFUSE, never proceed
+          // (spec §5.3 guard). Nothing has been signed.
+          const message = userFacingMessage(err);
+          error.value = message;
+          return { outcome: 'floor', message };
+        }
+        if (!answer.allowed) {
+          const message =
+            answer.message ||
+            'The community declined to revoke this Administrator.';
+          error.value = message;
+          return { outcome: 'floor', message };
+        }
+      }
+
+      // --- Sign the revoke (floor passed, or not an Administrator) ---
+      processingStep.value = 'Revoking credential...';
+      await keriClient.revokeCredential(orgAidPrefix, said);
+      console.log('[AdminActions] Catalogue credential revoked:', slug, said);
+
+      // Push the revocation state to the directory through the door so it
+      // reflects the drop (spec §5.3). Re-pushing the credential bytes is a
+      // no-op-safe way to refresh its TEL standing — idempotent on SAID and
+      // best-effort, never fails the revoke.
+      await pushIssuedCredential(said);
+
+      lastAction.value = { type: 'revoke', success: true, registrationId: memberAid };
+      return { outcome: 'revoked' };
+    } catch (err) {
+      const message = userFacingMessage(err);
+      error.value = message;
+      console.error('[AdminActions] revokeCatalogueCredential failed:', err);
+      lastAction.value = { type: 'revoke', success: false, registrationId: memberAid };
+      return { outcome: 'error', message };
+    } finally {
+      isProcessing.value = false;
+      processingStep.value = '';
+    }
+  }
+
+  /** One catalogue credential a member currently holds (spec §5.3's revoke list). */
+  interface HeldCatalogueCredential {
+    slug: string;
+    said: string;
+    displayName: string;
+    builtin: boolean;
+  }
+
+  /**
+   * The catalogue credentials a member currently holds (active, not revoked),
+   * resolved by matching each held ACDC's schema to the descriptor's `schemas`
+   * block (keyed by slug) and the catalogue entry (spec §5.3, §3.4). IDSS-only —
+   * a Coa-only backend keeps no catalogue, so this is empty there. A credential
+   * whose schema the descriptor does not name by slug is skipped (the app shows
+   * only what it can name). Used by the manage-credentials UI to list what a
+   * member holds and offer a single-credential revoke.
+   */
+  async function listMemberCatalogueCredentials(memberAid: string): Promise<HeldCatalogueCredential[]> {
+    const client = keriClient.getSignifyClient();
+    if (!client) return [];
+    let descriptor;
+    let catalogue;
+    try {
+      descriptor = await getCommunityDescriptor();
+      catalogue = await getCredentialCatalogue();
+    } catch {
+      return [];
+    }
+    if (descriptor.backend_kind !== BACKEND_KIND_IDSS) return [];
+
+    const schemaToSlug = new Map<string, string>();
+    for (const [slug, s] of Object.entries(descriptor.schemas ?? {})) {
+      if (s?.said) schemaToSlug.set(s.said, slug);
+    }
+
+    const creds = (await client.credentials().list({ limit: 200 })) as Array<{
+      sad: { d: string; s: string; a?: { i?: string } };
+      status?: { et?: string };
+    }>;
+    const held: HeldCatalogueCredential[] = [];
+    for (const c of creds) {
+      if (c.sad.a?.i !== memberAid) continue;
+      if (c.status?.et === 'rev' || c.status?.et === 'brv') continue;
+      const slug = schemaToSlug.get(c.sad.s);
+      if (!slug) continue;
+      const entry = catalogue.find((e) => e.slug === slug);
+      held.push({
+        slug,
+        said: c.sad.d,
+        displayName: entry?.displayName ?? slug,
+        builtin: entry?.builtin ?? false,
+      });
+    }
+    return held;
   }
 
   /**
@@ -1587,6 +1874,9 @@ export function useAdminActions() {
     upgradeMemberToSteward,
     reissueMembershipCredential,
     pushIssuedCredential,
+    issueCatalogueCredential,
+    revokeCatalogueCredential,
+    listMemberCatalogueCredentials,
     suspendMember,
     readmitMember,
     runAdoptWitnesses,
