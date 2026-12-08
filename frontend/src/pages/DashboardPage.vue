@@ -175,13 +175,24 @@
             <div class="members-header">
               <h3 class="card-title" v-if="pendingMembers.length > 0">Pending</h3>
               <h3 class="card-title" v-else>Members</h3>
-              <button
-                class="invite-btn"
-                @click="showInviteModal = true"
-              >
-                <UserPlus class="w-4 h-4" />
-                Invite Member
-              </button>
+              <div class="members-header-actions">
+                <button
+                  v-if="isSteward && isIdssBackend"
+                  class="invite-btn secondary"
+                  data-test="manage-credentials-btn"
+                  @click="showCatalogueModal = true"
+                >
+                  <Layers class="w-4 h-4" />
+                  Credentials
+                </button>
+                <button
+                  class="invite-btn"
+                  @click="showInviteModal = true"
+                >
+                  <UserPlus class="w-4 h-4" />
+                  Invite Member
+                </button>
+              </div>
             </div>
             <template v-if="pendingMembers.length > 0">
               <div class="members-list">
@@ -214,6 +225,9 @@
 
     <!-- Invite Member Modal -->
     <InviteMemberModal ref="inviteModalRef" v-model="showInviteModal" :isSteward="isSteward" />
+
+    <!-- Manage the credential catalogue (IDSS steward only, spec §8) -->
+    <ManageCatalogueModal :show="showCatalogueModal" @close="showCatalogueModal = false" />
 
     <!-- Member Profile Dialog -->
     <ProfileModal
@@ -279,6 +293,7 @@ import {
   RefreshCw,
   RotateCw,
   Loader2,
+  Layers,
 } from 'lucide-vue-next';
 import { getCommunityDescriptor } from 'src/lib/clientConfig';
 import { BACKEND_KIND_IDSS } from 'src/lib/descriptor';
@@ -309,6 +324,7 @@ import { useIdentityStore } from 'stores/identity';
 import { useActivityStore } from 'stores/activity';
 import { useChatStore } from 'stores/chat';
 import InviteMemberModal from 'src/components/dashboard/InviteMemberModal.vue';
+import ManageCatalogueModal from 'src/components/dashboard/ManageCatalogueModal.vue';
 import ProfileCard from 'src/components/profiles/ProfileCard.vue';
 import ProfileModal from 'src/components/profiles/ProfileModal.vue';
 
@@ -521,6 +537,7 @@ watch(lastEvent, (event) => {
 
 const adminAids = ref<string[]>([]);
 const showInviteModal = ref(false);
+const showCatalogueModal = ref(false);
 const refreshingActivity = ref(false);
 
 async function refreshActivity() {
@@ -1332,6 +1349,12 @@ function handleRoleUpdated(newRole: string) {
   }
 }
 
+.members-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
 .invite-btn {
   display: flex;
   align-items: center;
@@ -1348,6 +1371,12 @@ function handleRoleUpdated(newRole: string) {
 
   &:hover {
     opacity: 0.9;
+  }
+
+  &.secondary {
+    background-color: transparent;
+    color: var(--matou-primary);
+    border: 1px solid var(--matou-border, #e5e7eb);
   }
 }
 

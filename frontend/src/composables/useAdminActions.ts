@@ -10,7 +10,7 @@ import { useIdentityStore } from 'stores/identity';
 import { useProfilesStore } from 'stores/profiles';
 import { fetchOrgConfig } from 'src/api/config';
 import { getCommunityDescriptor, getMembershipSchemaSaid, getCredentialCatalogue } from 'src/lib/clientConfig';
-import { BACKEND_KIND_IDSS, ADMINISTRATOR_SLUG, MEMBERSHIP_SLUG } from 'src/lib/descriptor';
+import { BACKEND_KIND_IDSS, ADMINISTRATOR_SLUG, MEMBERSHIP_SLUG, type CatalogueEntry } from 'src/lib/descriptor';
 import { IDSS_STEWARD_APP_ROLE } from 'src/lib/spaces/steward';
 import {
   REVOKE_CHECK_PATH,
@@ -18,6 +18,17 @@ import {
   resolveCatalogueSchema,
   buildCatalogueAttributes,
 } from 'src/lib/keri/steward/catalogueIssue';
+import {
+  CATALOGUE_CREATE_PATH,
+  CATALOGUE_UPDATE_PATH,
+  CATALOGUE_DELETE_PATH,
+  isDeletable,
+  buildCreatePayload,
+  buildUpdatePayload,
+  buildDeletePayload,
+  type CatalogueDraft,
+  type CatalogueUpdate,
+} from 'src/lib/keri/steward/catalogueManage';
 import { buildMembershipAttributes, type MembershipBackend } from 'src/lib/membershipAttributes';
 import type { PendingRegistration } from './useRegistrationPolling';
 import { buildOobiCandidates } from 'src/lib/registrationResolve';
@@ -573,6 +584,226 @@ export function useAdminActions() {
       });
     }
     return held;
+  }
+
+  // --- Manage the catalogue (create / rename / change-look / retire / delete) ---
+  // ADR 0311 d.4/d.6 + DDR 0312 d.3, this repo's #871 (spec §8). The app WRITES
+  // the catalogue through the steward door; the control plane owns the record
+  // and the descriptor writer republishes the `credentials` block the app reads
+  // back (spec §3.1). Each of the five acts is one signed door post. A built-in
+  // (`membership` / `administrator`) can be renamed and re-looked but never
+  // deleted — it carries an app role (§3.4). These are IDSS-only: a Coa-only
+  // backend keeps no gateway catalogue (§11), so each refuses there.
+
+  /** Open the door against the current descriptor, refusing on a non-IDSS backend. */
+  async function openCatalogueDoor() {
+    const descriptor = await getCommunityDescriptor();
+    if (descriptor.backend_kind !== BACKEND_KIND_IDSS) {
+      throw new Error('The credential catalogue is managed only on an IDSS community.');
+    }
+    return openStewardDoor(descriptor.api_url ?? '');
+  }
+
+  /**
+   * Create a new catalogue credential (§8 act 1). The slug is derived from the
+   * name and fixed at this first create (DDR 0217 r.2); the display name and
+   * look are baked into LATER issuances only (ADR 0311 d.4). One signed door
+   * post; the descriptor republish makes the new entry visible to every wallet.
+   * Returns the created slug, or throws the gateway's reason on refusal.
+   */
+  async function createCatalogueCredential(draft: CatalogueDraft): Promise<string> {
+    if (isProcessing.value) throw new Error('Another action is already in progress.');
+    isProcessing.value = true;
+    error.value = null;
+    try {
+      processingStep.value = `Creating ${draft.displayName.trim()}...`;
+      const payload = buildCreatePayload(draft);
+      const door = await openCatalogueDoor();
+      await door.post(CATALOGUE_CREATE_PATH, payload);
+      return payload.slug as string;
+    } catch (err) {
+      error.value = userFacingMessage(err);
+      console.error('[AdminActions] createCatalogueCredential failed:', err);
+      throw err;
+    } finally {
+      isProcessing.value = false;
+      processingStep.value = '';
+    }
+  }
+
+  /**
+   * Apply a partial update to an existing catalogue entry — a rename (§8 act 2),
+   * a change-look (§8 act 3) or a retire (§8 act 4). Only the touched fields are
+   * sent, so a rename cannot clobber the look and a retire cannot clobber the
+   * name. A rename / look-change reaches LATER issuances only (ADR 0311 d.4):
+   * this writes the catalogue record, NEVER an issued ACDC. One signed door post.
+   */
+  async function updateCatalogueCredential(slug: string, update: CatalogueUpdate): Promise<void> {
+    if (isProcessing.value) throw new Error('Another action is already in progress.');
+    isProcessing.value = true;
+    error.value = null;
+    try {
+      processingStep.value = 'Updating the credential...';
+      const door = await openCatalogueDoor();
+      await door.post(CATALOGUE_UPDATE_PATH, buildUpdatePayload(slug, update));
+    } catch (err) {
+      error.value = userFacingMessage(err);
+      console.error('[AdminActions] updateCatalogueCredential failed:', err);
+      throw err;
+    } finally {
+      isProcessing.value = false;
+      processingStep.value = '';
+    }
+  }
+
+  /** Rename a catalogue credential — reaches later issuances only (§8 act 2). */
+  function renameCatalogueCredential(slug: string, displayName: string): Promise<void> {
+    return updateCatalogueCredential(slug, { displayName });
+  }
+
+  /** Change a catalogue credential's look — reaches later issuances only (§8 act 3). */
+  function changeCatalogueCredentialLook(slug: string, look: CatalogueUpdate['look']): Promise<void> {
+    return updateCatalogueCredential(slug, { look });
+  }
+
+  /**
+   * Retire a catalogue credential (§8 act 4): mark `retired: true`. Existing
+   * holders keep theirs (they render muted until the last is revoked), and the
+   * entry is no longer offerable for new issuance (§5.1, §7). A built-in may be
+   * retired is NOT allowed here — the two built-ins carry the app roles and must
+   * stay offerable; only a community credential is retired.
+   */
+  function retireCatalogueCredential(slug: string): Promise<void> {
+    return updateCatalogueCredential(slug, { retired: true });
+  }
+
+  /**
+   * The live (non-revoked) holders of a catalogue credential `slug`, resolved by
+   * matching every issued ACDC's schema to the descriptor's `schemas` block
+   * (keyed by slug), across ALL members (unlike {@link listMemberCatalogueCredentials},
+   * which scopes to one member). This is what delete-with-revoke lists before it
+   * revokes (§8 act 5): each holder's `aid` and the credential `said` to revoke.
+   * IDSS-only; empty on a Coa-only backend (no catalogue).
+   */
+  async function listCatalogueCredentialHolders(
+    slug: string,
+  ): Promise<Array<{ aid: string; said: string }>> {
+    const client = keriClient.getSignifyClient();
+    if (!client) return [];
+    let descriptor;
+    try {
+      descriptor = await getCommunityDescriptor();
+    } catch {
+      return [];
+    }
+    if (descriptor.backend_kind !== BACKEND_KIND_IDSS) return [];
+    const schemaSaid = descriptor.schemas?.[slug]?.said;
+    if (!schemaSaid) return [];
+
+    // Page through the whole credential list — delete-with-revoke must see EVERY
+    // holder, so a community past one page cannot have an entry removed while a
+    // live credential it issued stays unrevoked.
+    const PAGE = 200;
+    const holders: Array<{ aid: string; said: string }> = [];
+    for (let skip = 0; ; skip += PAGE) {
+      const page = (await client.credentials().list({ skip, limit: PAGE })) as Array<{
+        sad: { d: string; s: string; a?: { i?: string } };
+        status?: { et?: string };
+      }>;
+      for (const c of page) {
+        if (c.sad.s !== schemaSaid) continue;
+        if (c.status?.et === 'rev' || c.status?.et === 'brv') continue;
+        const aid = c.sad.a?.i;
+        if (!aid) continue;
+        holders.push({ aid, said: c.sad.d });
+      }
+      if (page.length < PAGE) break;
+    }
+    return holders;
+  }
+
+  /** The outcome of deleting a catalogue credential (§8 act 5). */
+  type DeleteOutcome =
+    | { outcome: 'deleted' }
+    /** Revoke-from-all was blocked: the last-Administrator floor refused a holder. */
+    | { outcome: 'floor'; message: string }
+    | { outcome: 'error'; message: string };
+
+  /**
+   * Delete a catalogue credential (§8 act 5). Deleting a credential with holders
+   * is a one-way, member-facing act, so the app offers only the two safe shapes
+   * the control panel already does (ADR 0311 d.6):
+   *
+   *   - `mode: 'retire'` — stop issuing, keep holders. The gentle shape: it is a
+   *     retire (§8 act 4), the entry stays for its existing holders.
+   *   - `mode: 'revoke'` — revoke EVERY holder's credential, then remove the
+   *     entry. A batch of the §5.3 revoke; the Administrator built-in is
+   *     floor-gated per holder (but a built-in is never deleted — see the guard).
+   *
+   * The order is irreversible-last: every revoke is signed and pushed FIRST, and
+   * only once they all succeed is the entry removed through the door — so a
+   * failed revoke leaves the entry in place (retryable), never an entry deleted
+   * out from under live holders. A floor refusal on any holder aborts the whole
+   * delete (nothing further is revoked) and surfaces the gateway's reason.
+   *
+   * A built-in is refused outright: it carries an app role and is never deleted.
+   */
+  async function deleteCatalogueCredential(params: {
+    entry: Pick<CatalogueEntry, 'slug' | 'displayName' | 'builtin'>;
+    mode: 'retire' | 'revoke';
+    onProgress?: (done: number, total: number) => void;
+  }): Promise<DeleteOutcome> {
+    const { entry, mode } = params;
+    if (!isDeletable(entry)) {
+      const message = `"${entry.displayName}" is a built-in credential and cannot be deleted.`;
+      error.value = message;
+      return { outcome: 'error', message };
+    }
+
+    // The gentle shape is just a retire — keep holders, stop issuing.
+    if (mode === 'retire') {
+      try {
+        await retireCatalogueCredential(entry.slug);
+        return { outcome: 'deleted' };
+      } catch (err) {
+        return { outcome: 'error', message: userFacingMessage(err) };
+      }
+    }
+
+    // revoke-from-all: revoke every holder (irreversible-last), THEN remove the
+    // entry. The revoke path owns the floor ask and the directory push (§5.3).
+    let holders: Array<{ aid: string; said: string }>;
+    try {
+      holders = await listCatalogueCredentialHolders(entry.slug);
+    } catch (err) {
+      return { outcome: 'error', message: userFacingMessage(err) };
+    }
+
+    for (let i = 0; i < holders.length; i++) {
+      const h = holders[i]!;
+      const result = await revokeCatalogueCredential({ slug: entry.slug, said: h.said, memberAid: h.aid });
+      if (result.outcome === 'floor') {
+        // A floor refusal aborts the delete — the entry stays, no further
+        // revoke is signed. (A community credential is never floor-gated, so
+        // this is the belt-and-braces guard if a slug were ever gated.)
+        return { outcome: 'floor', message: result.message };
+      }
+      if (result.outcome === 'error') {
+        return { outcome: 'error', message: result.message };
+      }
+      params.onProgress?.(i + 1, holders.length);
+    }
+
+    // Every holder revoked — now remove the entry through the door.
+    try {
+      const door = await openCatalogueDoor();
+      await door.post(CATALOGUE_DELETE_PATH, buildDeletePayload(entry.slug));
+      return { outcome: 'deleted' };
+    } catch (err) {
+      error.value = userFacingMessage(err);
+      console.error('[AdminActions] deleteCatalogueCredential (remove entry) failed:', err);
+      return { outcome: 'error', message: userFacingMessage(err) };
+    }
   }
 
   /**
@@ -2076,6 +2307,13 @@ export function useAdminActions() {
     issueCatalogueCredential,
     revokeCatalogueCredential,
     listMemberCatalogueCredentials,
+    createCatalogueCredential,
+    updateCatalogueCredential,
+    renameCatalogueCredential,
+    changeCatalogueCredentialLook,
+    retireCatalogueCredential,
+    listCatalogueCredentialHolders,
+    deleteCatalogueCredential,
     suspendMember,
     readmitMember,
     runAdoptWitnesses,
