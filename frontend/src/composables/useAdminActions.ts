@@ -13,19 +13,23 @@ import { getCommunityDescriptor, getMembershipSchemaSaid, getCredentialCatalogue
 import { BACKEND_KIND_IDSS, ADMINISTRATOR_SLUG, MEMBERSHIP_SLUG, type CatalogueEntry } from 'src/lib/descriptor';
 import { IDSS_STEWARD_APP_ROLE } from 'src/lib/spaces/steward';
 import {
-  REVOKE_CHECK_PATH,
+  revokeCheckPath,
   readFloorAnswer,
   resolveCatalogueSchema,
   buildCatalogueAttributes,
 } from 'src/lib/keri/steward/catalogueIssue';
 import {
   CATALOGUE_CREATE_PATH,
-  CATALOGUE_UPDATE_PATH,
-  CATALOGUE_DELETE_PATH,
+  catalogueRenamePath,
+  catalogueAppearancePath,
+  catalogueRetirePath,
+  catalogueDeletePath,
   isDeletable,
   buildCreatePayload,
-  buildUpdatePayload,
-  buildDeletePayload,
+  buildRenamePayload,
+  buildAppearancePayload,
+  touchesAppearance,
+  touchesRetire,
   type CatalogueDraft,
   type CatalogueUpdate,
 } from 'src/lib/keri/steward/catalogueManage';
@@ -38,7 +42,7 @@ import { pushHistoryWhenSigner } from 'src/lib/keri/steward/promotionHistory';
 import { findActiveIssuedCredentialSaid, isCredentialRevoked, type WalletCredential } from 'src/lib/keri/notifications';
 import { secureStorage } from 'src/lib/secureStorage';
 import { NotJoined, RotationCancelled, DoorRefused, userFacingMessage } from 'src/lib/keri/steward/errors';
-import { openDoor, ACCEPT_PATH, ROSTER_STATE_PATH, type RosterState } from 'src/lib/keri/steward/door';
+import { openDoor, DIRECTORY_CREDENTIALS_PATH, rosterStatePath, type RosterState } from 'src/lib/keri/steward/door';
 
 // Membership credential schema — the coa-shared Mātou fallback. An IDSS
 // community names its OWN Membership schema in the descriptor; every issuance
@@ -304,7 +308,7 @@ export function useAdminActions() {
     try {
       const door = await openStewardDoor(descriptor.api_url ?? '');
       const bytes = await keriClient.exportCredential(credentialSaid);
-      await door.post(ACCEPT_PATH, { said: credentialSaid, credential: bytes });
+      await door.post(DIRECTORY_CREDENTIALS_PATH, { said: credentialSaid, credential: bytes });
       console.log('[AdminActions] Pushed issued credential to the directory:', credentialSaid);
     } catch (err) {
       // 409 is the directory already holding this SAID — idempotent success, not
@@ -449,8 +453,9 @@ export function useAdminActions() {
    * adds a gate BEFORE signing a revoke of the **Administrator** credential:
    *
    *   - Ask the last-Administrator floor through the door
-   *     (`POST /credentials/revoke/check`). The gateway answers "ok" or "last
-   *     one"; the app holds no copy of the floor ("one answer for every wallet").
+   *     (`POST /steward/credentials/{slug}/revoke-check`, idss #2381). The
+   *     gateway answers "ok" or "last one"; the app holds no copy of the floor
+   *     ("one answer for every wallet").
    *   - On "last one" — or ANY non-"ok" answer, including an unreachable door —
    *     the app REFUSES and shows the gateway's reason; nothing is signed. The
    *     floor ask is non-skippable: a non-"ok" answer is NEVER "proceed" (the
@@ -487,7 +492,7 @@ export function useAdminActions() {
         try {
           const descriptor = await getCommunityDescriptor();
           const door = await openStewardDoor(descriptor.api_url ?? '');
-          const resp = await door.post(REVOKE_CHECK_PATH, { slug, said, holder: memberAid });
+          const resp = await door.post(revokeCheckPath(slug), { said, holder: memberAid });
           answer = readFloorAnswer(resp);
         } catch (err) {
           // An unreachable / refusing door is treated as REFUSE, never proceed
@@ -633,10 +638,15 @@ export function useAdminActions() {
 
   /**
    * Apply a partial update to an existing catalogue entry — a rename (§8 act 2),
-   * a change-look (§8 act 3) or a retire (§8 act 4). Only the touched fields are
-   * sent, so a rename cannot clobber the look and a retire cannot clobber the
-   * name. A rename / look-change reaches LATER issuances only (ADR 0311 d.4):
-   * this writes the catalogue record, NEVER an issued ACDC. One signed door post.
+   * a change-look (§8 act 3) or a retire (§8 act 4). idss #2297 serves one route
+   * per verb (rename / appearance / retire), so an update that touches several
+   * facets fans out into one signed door post PER verb — a fresh door each time,
+   * because a challenge is single-use (a second post on one handle is refused as
+   * spent). Only the touched facets are posted, so a rename cannot clobber the
+   * look and a retire cannot clobber the name. A rename / look-change reaches
+   * LATER issuances only (ADR 0311 d.4): this writes the catalogue record, NEVER
+   * an issued ACDC. The posts run in the fixed order rename → appearance →
+   * retire so a failure leaves a well-defined partial state (retryable).
    */
   async function updateCatalogueCredential(slug: string, update: CatalogueUpdate): Promise<void> {
     if (isProcessing.value) throw new Error('Another action is already in progress.');
@@ -644,8 +654,19 @@ export function useAdminActions() {
     error.value = null;
     try {
       processingStep.value = 'Updating the credential...';
-      const door = await openCatalogueDoor();
-      await door.post(CATALOGUE_UPDATE_PATH, buildUpdatePayload(slug, update));
+      const rename = buildRenamePayload(update);
+      if (rename) {
+        const door = await openCatalogueDoor();
+        await door.post(catalogueRenamePath(slug), rename);
+      }
+      if (touchesAppearance(update)) {
+        const door = await openCatalogueDoor();
+        await door.post(catalogueAppearancePath(slug), buildAppearancePayload(update.look));
+      }
+      if (touchesRetire(update)) {
+        const door = await openCatalogueDoor();
+        await door.post(catalogueRetirePath(slug), {});
+      }
     } catch (err) {
       error.value = userFacingMessage(err);
       console.error('[AdminActions] updateCatalogueCredential failed:', err);
@@ -797,7 +818,7 @@ export function useAdminActions() {
     // Every holder revoked — now remove the entry through the door.
     try {
       const door = await openCatalogueDoor();
-      await door.post(CATALOGUE_DELETE_PATH, buildDeletePayload(entry.slug));
+      await door.post(catalogueDeletePath(entry.slug), {});
       return { outcome: 'deleted' };
     } catch (err) {
       error.value = userFacingMessage(err);
@@ -808,11 +829,14 @@ export function useAdminActions() {
 
   /**
    * Write a member's roster state (active | suspended | removed) through the
-   * steward door (ADR 0311 d.11, spec §6/§4.2). The gateway's doors are what
-   * enforce a suspension — the app has no notion of it beyond this write — so
-   * unlike {@link pushIssuedCredential} this is NOT best-effort: the write is
-   * the point of a suspend/re-admit/remove, so a failure THROWS and the caller
-   * reports a partial run (retryable), never swallows it.
+   * steward door (ADR 0311 d.11, spec §6/§4.2). idss #2297 serves one route per
+   * verb — `POST /steward/members/{aid}/suspend`, `/readmit`, `/removal` — so
+   * the state maps to its verb route and posts an empty body (the {aid} and the
+   * verb carry the act). The gateway's doors are what enforce a suspension — the
+   * app has no notion of it beyond this write — so unlike
+   * {@link pushIssuedCredential} this is NOT best-effort: the write is the point
+   * of a suspend/re-admit/remove, so a failure THROWS and the caller reports a
+   * partial run (retryable), never swallows it.
    *
    * IDSS-only: a Coa-only backend has no gateway/roster to enforce a state
    * (spec §11), so this resolves as a no-op there. Idempotent on the gateway, so
@@ -836,7 +860,7 @@ export function useAdminActions() {
       // current signer of the group AID is a steward and nobody else opens it.
       sign: (message: string) => keriClient.signGroupMemberChallenge(orgAid, message),
     });
-    await door.post(ROSTER_STATE_PATH, { aid: memberAid, state });
+    await door.post(rosterStatePath(memberAid, state), {});
     console.log(`[AdminActions] Wrote roster state '${state}' for`, memberAid);
   }
 

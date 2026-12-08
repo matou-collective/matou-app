@@ -15,7 +15,7 @@ import {
   resolveCatalogueSchema,
   buildCatalogueAttributes,
   offerableForIssue,
-  REVOKE_CHECK_PATH,
+  revokeCheckPath,
 } from 'src/lib/keri/steward/catalogueIssue';
 import { ADMINISTRATOR_SLUG, MEMBERSHIP_SLUG, type CatalogueEntry } from 'src/lib/descriptor';
 
@@ -51,8 +51,8 @@ describe('readFloorAnswer (default-deny)', () => {
     expect(readFloorAnswer({ last: true }).message).toMatch(/last Administrator/i);
   });
 
-  it('pins the floor route under api_url', () => {
-    expect(REVOKE_CHECK_PATH).toBe('/credentials/revoke/check');
+  it('pins the floor route under api_url (idss #2381, behind the door)', () => {
+    expect(revokeCheckPath('administrator')).toBe('/steward/credentials/administrator/revoke-check');
   });
 });
 

@@ -21,16 +21,20 @@ const door = vi.hoisted(() => ({
   doorThrows: false,
   postedRoutes: [] as string[],
 }));
-const REVOKE_CHECK_PATH = '/credentials/revoke/check';
+// idss #2381 — the floor check keyed by the credential slug, behind the door.
+const REVOKE_CHECK_PATH = '/steward/credentials/administrator/revoke-check';
+const DIRECTORY_CREDENTIALS_PATH = '/directory/credentials';
 
 vi.mock('src/lib/keri/steward/door', () => ({
-  ACCEPT_PATH: '/directory/accept',
+  // Literals (not the outer consts) — the vi.mock factory is hoisted above them.
+  DIRECTORY_CREDENTIALS_PATH: '/directory/credentials',
+  rosterStatePath: (aid: string, state: string) => `/steward/members/${aid}/${state}`,
   openDoor: vi.fn(async () => {
     if (door.doorThrows) throw new Error('the steward door is down');
     return {
       post: vi.fn(async (route: string) => {
         door.postedRoutes.push(route);
-        return route === '/credentials/revoke/check' ? door.floorResponse : {};
+        return route.endsWith('/revoke-check') ? door.floorResponse : {};
       }),
     };
   }),
@@ -131,7 +135,7 @@ describe('revokeCatalogueCredential — the last-Administrator floor ask (§5.3)
 
     expect(result.outcome).toBe('floor');
     expect(result).toMatchObject({ message: expect.stringMatching(/only one Administrator/) });
-    expect(door.postedRoutes).toContain('/credentials/revoke/check');
+    expect(door.postedRoutes).toContain(REVOKE_CHECK_PATH);
     expect(revokeCredential).not.toHaveBeenCalled();
   });
 
@@ -162,10 +166,10 @@ describe('revokeCatalogueCredential — the last-Administrator floor ask (§5.3)
     const result = await revokeCatalogueCredential({ slug: 'administrator', said: 'EADMINCRED', memberAid: MEMBER });
 
     expect(result.outcome).toBe('revoked');
-    expect(door.postedRoutes.indexOf('/credentials/revoke/check')).toBeGreaterThanOrEqual(0);
+    expect(door.postedRoutes.indexOf(REVOKE_CHECK_PATH)).toBeGreaterThanOrEqual(0);
     expect(revokeCredential).toHaveBeenCalledWith('ORGAID', 'EADMINCRED');
     // Revocation state re-pushed to the directory through the door.
-    expect(door.postedRoutes).toContain('/directory/accept');
+    expect(door.postedRoutes).toContain(DIRECTORY_CREDENTIALS_PATH);
   });
 
   it('a non-Administrator credential is revoked WITHOUT any floor ask', async () => {
@@ -174,7 +178,7 @@ describe('revokeCatalogueCredential — the last-Administrator floor ask (§5.3)
     const result = await revokeCatalogueCredential({ slug: 'partner', said: 'EPARTNERCRED', memberAid: MEMBER });
 
     expect(result.outcome).toBe('revoked');
-    expect(door.postedRoutes).not.toContain('/credentials/revoke/check');
+    expect(door.postedRoutes).not.toContain(REVOKE_CHECK_PATH);
     expect(revokeCredential).toHaveBeenCalledWith('ORGAID', 'EPARTNERCRED');
   });
 });
@@ -192,7 +196,7 @@ describe('issueCatalogueCredential — issue any catalogue credential (§5.1)', 
     expect(schema).toBe(MEMBERSHIP_SAID);
     expect(issuee).toBe(MEMBER);
     expect(data).toMatchObject({ communityName: 'Whakatōhea Demo', role: 'member', name: 'Aroha' });
-    expect(door.postedRoutes).toContain('/directory/accept');
+    expect(door.postedRoutes).toContain(DIRECTORY_CREDENTIALS_PATH);
   });
 
   it('refuses a RETIRED catalogue entry (not offerable for new issuance)', async () => {

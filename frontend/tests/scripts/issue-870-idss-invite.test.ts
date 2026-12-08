@@ -31,7 +31,7 @@ vi.mock('src/lib/keri/client', () => ({
 }));
 
 import { useIdssInvite } from 'src/composables/useIdssInvite';
-import { MINT_INVITE_PATH } from 'src/lib/keri/steward/door';
+import { STEWARD_INVITES_PATH } from 'src/lib/keri/steward/door';
 import { DoorRefused } from 'src/lib/keri/steward/errors';
 
 const ORG_AID = 'EOrgGroupAid0000000000000000000000000000000';
@@ -77,7 +77,7 @@ describe('useIdssInvite (#870)', () => {
     expect(signGroupMemberChallenge).toHaveBeenCalledWith(ORG_AID, 'msg');
     // One post, to the invite-mint route, Membership always in the preset.
     expect(posts).toHaveLength(1);
-    expect(posts[0]!.route).toBe(MINT_INVITE_PATH);
+    expect(posts[0]!.route).toBe(STEWARD_INVITES_PATH);
     expect(posts[0]!.payload.preset).toEqual(['membership', 'volunteer']);
     expect(posts[0]!.payload.single_use).toBe(true);
     expect(posts[0]!.payload.expires_at).toBeUndefined();
