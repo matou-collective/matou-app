@@ -32,6 +32,22 @@ vi.mock('src/composables/usePreCreatedInvite', () => ({
   }),
 }));
 
+// On IDSS the invite modal uses the gateway-token path (#870): the preset
+// picker (catalogue store) + useIdssInvite, NOT the role dropdown. Stub both so
+// the IDSS branch mounts under happy-dom without pinia / KERIA.
+vi.mock('src/composables/useIdssInvite', () => ({
+  useIdssInvite: () => ({
+    isSubmitting: ref(false),
+    error: ref(null),
+    result: ref(null),
+    createInvite: vi.fn(async () => true),
+    reset: vi.fn(),
+  }),
+}));
+vi.mock('stores/catalogue', () => ({
+  useCatalogueStore: () => ({ loaded: true, offerable: [], load: vi.fn() }),
+}));
+
 const spies = vi.hoisted(() => ({
   upgradeMemberToSteward: vi.fn(async () => true),
   reissueMembershipCredential: vi.fn(async () => true),
@@ -90,11 +106,14 @@ describe('#669 Invite Member editor — Founding Member per backend', () => {
   it('does NOT offer Founding Member on an IDSS backend (AC4)', () => {
     appState.isIdssBackend = true;
     const wrapper = mountInvite();
+    // On IDSS the invite is the gateway-token preset path (#870): there is no
+    // initial-role dropdown at all, so Founding Member (and every other role
+    // string) is impossible to confer by invite — the signer-conferring fact is
+    // the promotion rail's alone. The preset picker is shown instead.
     const options = wrapper.findAll('option').map((o) => o.attributes('value'));
     expect(options).not.toContain('Founding Member');
-    // The other roles remain — only the signer-conferring role is withheld.
-    expect(options).toContain('Member');
-    expect(options).toContain('Community Steward');
+    expect(options).not.toContain('Community Steward');
+    expect(wrapper.text()).toContain('Credential preset');
     wrapper.unmount();
   });
 });

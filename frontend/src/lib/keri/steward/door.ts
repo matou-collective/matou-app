@@ -40,6 +40,16 @@ export const CHALLENGE_PATH = '/steward/challenge';
 export const ACCEPT_PATH = '/directory/accept';
 
 /**
+ * The invite-mint route, relative to `api_url` — where a steward mints the
+ * gateway's invite token with a credential preset (spec §7, ADR 0311 d.12). The
+ * gateway bakes the preset into the token so the joining member is issued those
+ * credentials on admission, and answers with the token and the app-first link
+ * the wallet shares (W-S0, idss DDR 0230). Like the other routes here, the exact
+ * path is the idss side's to settle; this is the one place to re-point it.
+ */
+export const MINT_INVITE_PATH = '/invites/mint';
+
+/**
  * The roster-state route, relative to `api_url` — where a member's `active` /
  * `suspended` / `removed` roster state is written (spec §4.2, §6; ADR 0311
  * d.11). The gateway's doors are what enforce a suspension, so this write is
