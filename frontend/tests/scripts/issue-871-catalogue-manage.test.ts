@@ -13,23 +13,31 @@
 import { describe, it, expect } from 'vitest';
 import {
   CATALOGUE_CREATE_PATH,
-  CATALOGUE_UPDATE_PATH,
-  CATALOGUE_DELETE_PATH,
+  catalogueRenamePath,
+  catalogueAppearancePath,
+  catalogueRetirePath,
+  catalogueDeletePath,
   BUILTIN_SLUGS,
   isDeletable,
   deriveSlug,
   validateDraft,
   buildCreatePayload,
-  buildUpdatePayload,
-  buildDeletePayload,
+  buildRenamePayload,
+  buildAppearancePayload,
 } from 'src/lib/keri/steward/catalogueManage';
 import { MEMBERSHIP_SLUG, ADMINISTRATOR_SLUG } from 'src/lib/descriptor';
 
-describe('catalogue routes', () => {
-  it('pins the three catalogue-write routes under api_url', () => {
-    expect(CATALOGUE_CREATE_PATH).toBe('/credentials/catalogue/create');
-    expect(CATALOGUE_UPDATE_PATH).toBe('/credentials/catalogue/update');
-    expect(CATALOGUE_DELETE_PATH).toBe('/credentials/catalogue/delete');
+describe('catalogue routes (idss #2297, per-verb)', () => {
+  it('pins the create route and the slug-keyed per-verb routes under api_url', () => {
+    expect(CATALOGUE_CREATE_PATH).toBe('/steward/credentials');
+    expect(catalogueRenamePath('harvest-partner')).toBe('/steward/credentials/harvest-partner/rename');
+    expect(catalogueAppearancePath('harvest-partner')).toBe('/steward/credentials/harvest-partner/appearance');
+    expect(catalogueRetirePath('harvest-partner')).toBe('/steward/credentials/harvest-partner/retire');
+    expect(catalogueDeletePath('harvest-partner')).toBe('/steward/credentials/harvest-partner/delete');
+  });
+
+  it('url-encodes the slug in a path (a stray separator cannot break the segment)', () => {
+    expect(catalogueRenamePath('a/b')).toBe('/steward/credentials/a%2Fb/rename');
   });
 });
 
@@ -118,37 +126,35 @@ describe('buildCreatePayload', () => {
   });
 });
 
-describe('buildUpdatePayload (partial — rename / change-look / retire)', () => {
-  it('a rename sends only the display name (never clobbers the look)', () => {
-    expect(buildUpdatePayload('harvest-partner', { displayName: '  Harvest Ally  ' })).toEqual({
-      slug: 'harvest-partner',
+describe('buildRenamePayload (text fields → the rename route)', () => {
+  it('a rename sends only the display name (the slug keys the route path)', () => {
+    expect(buildRenamePayload({ displayName: '  Harvest Ally  ' })).toEqual({
       display_name: 'Harvest Ally',
     });
   });
 
-  it('a change-look sends only the look', () => {
-    expect(buildUpdatePayload('harvest-partner', { look: { icon: 'anchor', background: '#01579b' } })).toEqual({
-      slug: 'harvest-partner',
+  it('carries the touched text fields (name + description + criteria), trimmed', () => {
+    expect(
+      buildRenamePayload({ displayName: 'N', description: '  d  ', criteria: '  c  ' }),
+    ).toEqual({ display_name: 'N', description: 'd', criteria: 'c' });
+  });
+
+  it('returns null when the update touches no text field (so the caller skips the rename post)', () => {
+    expect(buildRenamePayload({ look: { icon: 'anchor' } })).toBeNull();
+    expect(buildRenamePayload({ retired: true })).toBeNull();
+    expect(buildRenamePayload({})).toBeNull();
+  });
+});
+
+describe('buildAppearancePayload (look → the appearance route)', () => {
+  it('sends the cleaned look under `look` (the slug keys the route path)', () => {
+    expect(buildAppearancePayload({ icon: 'anchor', background: '#01579b' })).toEqual({
       look: { icon: 'anchor', background: '#01579b' },
     });
   });
 
-  it('a retire sends only the retired flag', () => {
-    expect(buildUpdatePayload('harvest-partner', { retired: true })).toEqual({
-      slug: 'harvest-partner',
-      retired: true,
-    });
-  });
-
-  it('carries only the touched fields, leaving the rest for the control plane', () => {
-    const payload = buildUpdatePayload('x', { displayName: 'N', retired: false });
-    expect(payload).toEqual({ slug: 'x', display_name: 'N', retired: false });
-    expect(payload).not.toHaveProperty('look');
-  });
-});
-
-describe('buildDeletePayload', () => {
-  it('names the slug to remove', () => {
-    expect(buildDeletePayload('harvest-partner')).toEqual({ slug: 'harvest-partner' });
+  it('an empty look sends an empty look object', () => {
+    expect(buildAppearancePayload({})).toEqual({ look: {} });
+    expect(buildAppearancePayload(undefined)).toEqual({ look: {} });
   });
 });

@@ -8,10 +8,9 @@
  * injectable so the load-bearing guard — "a non-`ok` floor answer NEVER
  * proceeds" — is pinned by a unit test without a live gateway.
  *
- * The exact floor route and its answer shape are the idss side's to settle
- * (spec §4.1/§5.3, "#867/#868's counterpart"); the constant and the defensive
- * reader below name them per the spec and are the one place to re-point if the
- * door contract lands them elsewhere.
+ * The floor route and the defensive answer reader below are the one place to
+ * re-point; the route-pin test (`tests/scripts/issue-883-steward-routes.test.ts`,
+ * #883) checks it against the idss route fixture.
  */
 
 import { ADMINISTRATOR_SLUG, MEMBERSHIP_SLUG, type CatalogueEntry, type CredentialLook } from 'src/lib/descriptor';
@@ -21,9 +20,20 @@ import { ADMINISTRATOR_SLUG, MEMBERSHIP_SLUG, type CatalogueEntry, type Credenti
  * (= `.../api/v1/idip`), posted through the steward door BEFORE any revoke of
  * the Administrator credential is signed (spec §5.3). The gateway answers "ok"
  * or "last one"; the app holds no copy of the floor ("one answer for every
- * wallet").
+ * wallet"). The body carries `{said, holder}` — the slug keys the route path.
+ *
+ * idss #2381 moves this check behind the steward door from its operator-only
+ * home; the exact route is pending #2381's merge. This repo ruled it under
+ * ADR 0174 (#883) to the credentials-namespace pattern idss #2297 settles for
+ * the other catalogue acts (`/steward/credentials/{slug}/…`), flagged
+ * `pending #2381` in the route fixture so it re-points in one place when #2381
+ * lands. The floor reader is default-deny, so a path mismatch REFUSES the
+ * revoke (never wrongly permits it) — the guard fails safe.
+ * idss source: `internal/controlapi/idip_steward_catalogue.go` (#2381, pending).
  */
-export const REVOKE_CHECK_PATH = '/credentials/revoke/check';
+export function revokeCheckPath(slug: string): string {
+  return `/steward/credentials/${encodeURIComponent(slug)}/revoke-check`;
+}
 
 /** The gateway's answer to the floor ask, read defensively (snake_case on the wire). */
 export interface FloorAnswer {

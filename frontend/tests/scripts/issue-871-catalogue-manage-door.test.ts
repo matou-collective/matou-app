@@ -25,12 +25,12 @@ const door = vi.hoisted(() => ({
 }));
 
 vi.mock('src/lib/keri/steward/door', () => ({
-  ACCEPT_PATH: '/directory/accept',
-  ROSTER_STATE_PATH: '/directory/roster/state',
+  DIRECTORY_CREDENTIALS_PATH: '/directory/credentials',
+  rosterStatePath: (aid: string, state: string) => `/steward/members/${aid}/${state}`,
   openDoor: vi.fn(async () => ({
     post: vi.fn(async (route: string, payload: unknown) => {
       door.posted.push({ route, payload });
-      return route === '/credentials/revoke/check' ? door.floorResponse : {};
+      return route.endsWith('/revoke-check') ? door.floorResponse : {};
     }),
   })),
 }));
@@ -137,8 +137,8 @@ describe('create / rename / change-look / retire — one signed door post each (
       look: { icon: 'leaf', background: '#2e7d32' },
     });
     expect(slug).toBe('harvest-ally');
-    expect(postedRoutes()).toContain('/credentials/catalogue/create');
-    expect(payloadFor('/credentials/catalogue/create')).toEqual({
+    expect(postedRoutes()).toContain('/steward/credentials');
+    expect(payloadFor('/steward/credentials')).toEqual({
       slug: 'harvest-ally',
       display_name: 'Harvest Ally',
       description: 'Opens the harvest door.',
@@ -147,31 +147,32 @@ describe('create / rename / change-look / retire — one signed door post each (
     });
   });
 
-  it('rename is a PARTIAL update — only the display name (never clobbers the look)', async () => {
+  it('rename posts to the slug-keyed rename route with only the display name', async () => {
     const { renameCatalogueCredential } = useCatalogueManagement();
     await renameCatalogueCredential('harvest-partner', 'Harvest Ally');
-    expect(payloadFor('/credentials/catalogue/update')).toEqual({
-      slug: 'harvest-partner',
+    expect(postedRoutes()).toEqual(['/steward/credentials/harvest-partner/rename']);
+    expect(payloadFor('/steward/credentials/harvest-partner/rename')).toEqual({
       display_name: 'Harvest Ally',
     });
   });
 
-  it('change-look is a PARTIAL update — only the look', async () => {
+  it('change-look posts to the appearance route with only the look', async () => {
     const { changeCatalogueCredentialLook } = useCatalogueManagement();
     await changeCatalogueCredentialLook('harvest-partner', { icon: 'anchor', background: '#01579b' });
-    expect(payloadFor('/credentials/catalogue/update')).toEqual({
-      slug: 'harvest-partner',
+    expect(postedRoutes()).toEqual(['/steward/credentials/harvest-partner/appearance']);
+    expect(payloadFor('/steward/credentials/harvest-partner/appearance')).toEqual({
       look: { icon: 'anchor', background: '#01579b' },
     });
   });
 
-  it('retire marks retired: true', async () => {
+  it('retire posts to the retire route (the verb carries the act, empty body)', async () => {
     const { retireCatalogueCredential } = useCatalogueManagement();
     await retireCatalogueCredential('harvest-partner');
-    expect(payloadFor('/credentials/catalogue/update')).toEqual({ slug: 'harvest-partner', retired: true });
+    expect(postedRoutes()).toEqual(['/steward/credentials/harvest-partner/retire']);
+    expect(payloadFor('/steward/credentials/harvest-partner/retire')).toEqual({});
   });
 
-  it('a combined edit (name + description + criteria + look) rides ONE update post', async () => {
+  it('a combined edit fans out one signed post per verb (rename + appearance)', async () => {
     const { updateCatalogueCredential } = useCatalogueManagement();
     await updateCatalogueCredential('harvest-partner', {
       displayName: 'Harvest Ally',
@@ -179,11 +180,18 @@ describe('create / rename / change-look / retire — one signed door post each (
       criteria: 'Active for a year.',
       look: { icon: 'anchor' },
     });
-    expect(payloadFor('/credentials/catalogue/update')).toEqual({
-      slug: 'harvest-partner',
+    // Text fields ride the rename route; the look rides the appearance route —
+    // two posts, in the fixed rename → appearance order.
+    expect(postedRoutes()).toEqual([
+      '/steward/credentials/harvest-partner/rename',
+      '/steward/credentials/harvest-partner/appearance',
+    ]);
+    expect(payloadFor('/steward/credentials/harvest-partner/rename')).toEqual({
       display_name: 'Harvest Ally',
       description: 'Now opens two doors.',
       criteria: 'Active for a year.',
+    });
+    expect(payloadFor('/steward/credentials/harvest-partner/appearance')).toEqual({
       look: { icon: 'anchor' },
     });
   });
@@ -198,7 +206,7 @@ describe('delete (§8 act 5)', () => {
     });
     expect(result.outcome).toBe('error');
     expect(revokeCredential).not.toHaveBeenCalled();
-    expect(postedRoutes()).not.toContain('/credentials/catalogue/delete');
+    expect(postedRoutes().some((r) => r.endsWith('/delete'))).toBe(false);
   });
 
   it('mode retire keeps holders — a plain retire, no revoke', async () => {
@@ -208,9 +216,10 @@ describe('delete (§8 act 5)', () => {
       mode: 'retire',
     });
     expect(result.outcome).toBe('deleted');
-    expect(payloadFor('/credentials/catalogue/update')).toEqual({ slug: 'harvest-partner', retired: true });
+    expect(postedRoutes()).toEqual(['/steward/credentials/harvest-partner/retire']);
+    expect(payloadFor('/steward/credentials/harvest-partner/retire')).toEqual({});
     expect(revokeCredential).not.toHaveBeenCalled();
-    expect(postedRoutes()).not.toContain('/credentials/catalogue/delete');
+    expect(postedRoutes().some((r) => r.endsWith('/delete'))).toBe(false);
   });
 
   it('listCatalogueCredentialHolders returns only the live holders of the slug', async () => {
@@ -237,10 +246,10 @@ describe('delete (§8 act 5)', () => {
     expect(revokeCredential).toHaveBeenCalledTimes(2);
     // Each revocation pushed to the directory, and the entry removed LAST.
     const routes = postedRoutes();
-    expect(routes.filter((r) => r === '/directory/accept').length).toBe(2);
-    expect(routes).toContain('/credentials/catalogue/delete');
-    expect(routes.indexOf('/credentials/catalogue/delete')).toBe(routes.length - 1);
-    expect(payloadFor('/credentials/catalogue/delete')).toEqual({ slug: 'harvest-partner' });
+    expect(routes.filter((r) => r === '/directory/credentials').length).toBe(2);
+    expect(routes).toContain('/steward/credentials/harvest-partner/delete');
+    expect(routes.indexOf('/steward/credentials/harvest-partner/delete')).toBe(routes.length - 1);
+    expect(payloadFor('/steward/credentials/harvest-partner/delete')).toEqual({});
     expect(progress).toEqual([[1, 2], [2, 2]]);
   });
 
@@ -252,6 +261,6 @@ describe('delete (§8 act 5)', () => {
       mode: 'revoke',
     });
     expect(result.outcome).toBe('error');
-    expect(postedRoutes()).not.toContain('/credentials/catalogue/delete');
+    expect(postedRoutes().some((r) => r.endsWith('/delete'))).toBe(false);
   });
 });

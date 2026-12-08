@@ -20,7 +20,7 @@ import { useKERIClient } from 'src/lib/keri/client';
 import { getCommunityDescriptor } from 'src/lib/clientConfig';
 import { BACKEND_KIND_IDSS, MEMBERSHIP_SLUG, ADMINISTRATOR_SLUG } from 'src/lib/descriptor';
 import { resolveHeldOrgGroup } from 'src/composables/useOrgActInbox';
-import { openDoor, MINT_INVITE_PATH } from 'src/lib/keri/steward/door';
+import { openDoor, STEWARD_INVITES_PATH } from 'src/lib/keri/steward/door';
 import { userFacingMessage } from 'src/lib/keri/steward/errors';
 
 /** What the steward asks the gateway to mint. */
@@ -112,7 +112,7 @@ export function useIdssInvite() {
         payload.expires_at = expiry.toISOString();
       }
 
-      const minted = (await door.post<MintResponse>(MINT_INVITE_PATH, payload)) ?? {};
+      const minted = (await door.post<MintResponse>(STEWARD_INVITES_PATH, payload)) ?? {};
       const token = minted.token ?? minted.invite_token ?? '';
       // Present the gateway's own app-first link when it returns one; otherwise
       // the token is the shareable code (the exact link shape is the gateway's

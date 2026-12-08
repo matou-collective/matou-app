@@ -20,44 +20,37 @@
  * the spaces door (`src/lib/spaces/door.ts`, idss #1608): a fetched challenge, a
  * signature over the door-bound message, posted as snake_case JSON.
  *
- * The exact gateway routes and the signed-message prefix are the idss side's to
- * settle (idss #867's counterpart; spec §4.1, §12 "open contract points"); the
- * constants below name them per the spec and are the one place to re-point if
- * the door contract lands them elsewhere. The wallet implements against this
- * shape and a later golden fixture (as the spaces/app doors carry one) pins it.
+ * The gateway routes below are the ones idss #2297 settles (ADR 0311 d.7/d.8);
+ * each constant / path builder is the one place to re-point, and the route-pin
+ * test (`tests/scripts/issue-883-steward-routes.test.ts`, this repo's #883)
+ * checks every app call against the idss route fixture so a drift fails here
+ * rather than live. The signed-message prefix stays the idss-settled bound
+ * form (ADR 0236 §5).
  */
 
 import { DoorRefused, DoorUnreachable } from './errors';
 
-/** The challenge route, relative to the descriptor's `api_url` (= `.../api/v1/idip`). */
+/** The challenge route, relative to the descriptor's `api_url` (= `.../api/v1/idip`).
+ *  idss source: `internal/controlapi/idip_steward_door.go`. */
 export const CHALLENGE_PATH = '/steward/challenge';
 
 /**
- * The directory's accept route, relative to `api_url` — where an issued
+ * The directory's credentials route, relative to `api_url` — where an issued
  * credential's bytes are pushed at issuance (spec §4.3). Idempotent on SAID: a
  * re-push of a credential the directory already holds is a no-op (2xx / 409).
+ * idss source: `internal/controlapi/idip_directory.go` (idss #2297).
  */
-export const ACCEPT_PATH = '/directory/accept';
+export const DIRECTORY_CREDENTIALS_PATH = '/directory/credentials';
 
 /**
- * The invite-mint route, relative to `api_url` — where a steward mints the
- * gateway's invite token with a credential preset (spec §7, ADR 0311 d.12). The
- * gateway bakes the preset into the token so the joining member is issued those
+ * The invite route, relative to `api_url` — where a steward mints the gateway's
+ * invite token with a credential preset (spec §7, ADR 0311 d.12). The gateway
+ * bakes the preset into the token so the joining member is issued those
  * credentials on admission, and answers with the token and the app-first link
- * the wallet shares (W-S0, idss DDR 0230). Like the other routes here, the exact
- * path is the idss side's to settle; this is the one place to re-point it.
+ * the wallet shares (W-S0, idss DDR 0230).
+ * idss source: `internal/controlapi/idip_steward_invite.go` (idss #2297).
  */
-export const MINT_INVITE_PATH = '/invites/mint';
-
-/**
- * The roster-state route, relative to `api_url` — where a member's `active` /
- * `suspended` / `removed` roster state is written (spec §4.2, §6; ADR 0311
- * d.11). The gateway's doors are what enforce a suspension, so this write is
- * the point of a suspend/re-admit/remove, not a best-effort extra. Idempotent:
- * writing a state the roster already holds converges, so a retried act finishes
- * the pair rather than half-doing it.
- */
-export const ROSTER_STATE_PATH = '/directory/roster/state';
+export const STEWARD_INVITES_PATH = '/steward/invites';
 
 /**
  * A member's roster standing the app writes through the door (DDR 0312 d.8):
@@ -65,6 +58,42 @@ export const ROSTER_STATE_PATH = '/directory/roster/state';
  * credentials dormant) or `removed` (dropped from the directory's list).
  */
 export type RosterState = 'active' | 'suspended' | 'removed';
+
+/**
+ * The per-verb membership routes, relative to `api_url`, that write a member's
+ * roster standing (spec §4.2, §6; ADR 0311 d.11). idss #2297 serves one route
+ * per verb — `POST /steward/members/{aid}/suspend`, `/readmit`, `/removal` —
+ * rather than a single roster-state write, so the app posts to the verb route
+ * with an empty body (the {aid} and verb carry the act). The gateway's doors are
+ * what enforce a suspension, so this write is the point of a suspend/re-admit/
+ * remove, not a best-effort extra; each route is idempotent, so a retried act
+ * converges rather than half-doing the pair.
+ * idss source: `internal/controlapi/idip_steward_membership.go` (idss #2297).
+ */
+function memberVerbPath(aid: string, verb: string): string {
+  return `/steward/members/${encodeURIComponent(aid)}/${verb}`;
+}
+export function memberSuspendPath(aid: string): string {
+  return memberVerbPath(aid, 'suspend');
+}
+export function memberReadmitPath(aid: string): string {
+  return memberVerbPath(aid, 'readmit');
+}
+export function memberRemovalPath(aid: string): string {
+  return memberVerbPath(aid, 'removal');
+}
+
+/** The membership verb route for a roster state the app writes through the door. */
+export function rosterStatePath(aid: string, state: RosterState): string {
+  switch (state) {
+    case 'suspended':
+      return memberSuspendPath(aid);
+    case 'active':
+      return memberReadmitPath(aid);
+    case 'removed':
+      return memberRemovalPath(aid);
+  }
+}
 
 /**
  * The door-bound signing prefix (spec §4; sibling of `idss-idp:` for sign-in and

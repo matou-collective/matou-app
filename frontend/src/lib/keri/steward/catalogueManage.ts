@@ -12,26 +12,42 @@
  * deleted", "the slug is fixed at first create") are pinned by a unit test
  * without a live gateway.
  *
- * The exact catalogue routes are the idss side's to settle (spec §4.1/§8, the
- * open contract point the idss counterpart lands); the constants below name
- * them per the spec and are the one place to re-point if the door contract
- * lands them elsewhere — exactly as `catalogueIssue.ts` names the floor route.
+ * The catalogue routes below are the ones idss #2297 settles
+ * (`internal/controlapi/idip_steward_catalogue.go`); each constant / path
+ * builder is the one place to re-point, and the route-pin test
+ * (`tests/scripts/issue-883-steward-routes.test.ts`, #883) checks every app call
+ * against the idss route fixture.
  */
 
 import { ADMINISTRATOR_SLUG, MEMBERSHIP_SLUG, type CredentialLook } from 'src/lib/descriptor';
 
 /**
- * The catalogue-write routes, relative to the descriptor's `api_url`
- * (= `.../api/v1/idip`). Each of §8's five acts posts through the steward door
- * to one of these; create births a new entry, update carries a rename /
- * look-change / retire (a partial update of an existing entry), and delete
- * removes an entry after its holders are revoked (§8 act 5). The control plane
- * applies the write to the definitions record and the descriptor writer
+ * The catalogue routes, relative to the descriptor's `api_url`
+ * (= `.../api/v1/idip`). idss #2297 serves one route per act rather than a
+ * single update write: create births a new entry (`POST /steward/credentials`),
+ * and each edit of an existing entry posts to its own verb route keyed by the
+ * entry's stable slug — rename (text fields), appearance (look), retire (the
+ * retired flag) and delete (remove the entry after its holders are revoked, §8
+ * act 5). The control plane applies the write and the descriptor writer
  * republishes the `credentials` block the app reads back.
+ * idss source: `internal/controlapi/idip_steward_catalogue.go`.
  */
-export const CATALOGUE_CREATE_PATH = '/credentials/catalogue/create';
-export const CATALOGUE_UPDATE_PATH = '/credentials/catalogue/update';
-export const CATALOGUE_DELETE_PATH = '/credentials/catalogue/delete';
+export const CATALOGUE_CREATE_PATH = '/steward/credentials';
+function catalogueVerbPath(slug: string, verb: string): string {
+  return `${CATALOGUE_CREATE_PATH}/${encodeURIComponent(slug)}/${verb}`;
+}
+export function catalogueRenamePath(slug: string): string {
+  return catalogueVerbPath(slug, 'rename');
+}
+export function catalogueAppearancePath(slug: string): string {
+  return catalogueVerbPath(slug, 'appearance');
+}
+export function catalogueRetirePath(slug: string): string {
+  return catalogueVerbPath(slug, 'retire');
+}
+export function catalogueDeletePath(slug: string): string {
+  return catalogueVerbPath(slug, 'delete');
+}
 
 /** The two built-ins carry the two app roles (§3.4) and can never be deleted (§8). */
 export const BUILTIN_SLUGS: ReadonlySet<string> = new Set([MEMBERSHIP_SLUG, ADMINISTRATOR_SLUG]);
@@ -141,22 +157,38 @@ export interface CatalogueUpdate {
 }
 
 /**
- * Build a partial update payload for an existing `slug`. Only the touched
- * fields are sent, so a rename cannot clobber the look and a retire cannot
- * clobber the name. A rename and a look-change reach LATER issuances only
- * (ADR 0311 d.4) — this writes the catalogue record, never an issued ACDC.
+ * Build the body for the **rename** route — the catalogue entry's text fields
+ * (display name, description, criteria). idss #2297 keys the entry by `{slug}`
+ * in the route path, so the body carries only the touched text fields. Returns
+ * `null` when the update touches no text field, so the caller skips the rename
+ * post entirely (the look and the retired flag ride their own verb routes). A
+ * rename reaches LATER issuances only (ADR 0311 d.4) — this writes the catalogue
+ * record, never an issued ACDC.
  */
-export function buildUpdatePayload(slug: string, update: CatalogueUpdate): Record<string, unknown> {
-  const payload: Record<string, unknown> = { slug };
+export function buildRenamePayload(update: CatalogueUpdate): Record<string, unknown> | null {
+  const payload: Record<string, unknown> = {};
   if (update.displayName !== undefined) payload.display_name = update.displayName.trim();
   if (update.description !== undefined) payload.description = update.description.trim();
   if (update.criteria !== undefined) payload.criteria = update.criteria.trim();
-  if (update.look !== undefined) payload.look = cleanLook(update.look);
-  if (update.retired !== undefined) payload.retired = update.retired;
-  return payload;
+  return Object.keys(payload).length ? payload : null;
 }
 
-/** The delete payload — the slug of the entry to remove once its holders are revoked (§8 act 5). */
-export function buildDeletePayload(slug: string): Record<string, unknown> {
-  return { slug };
+/**
+ * Build the body for the **appearance** route — the catalogue entry's look. The
+ * entry is keyed by `{slug}` in the route path (idss #2297), so the body carries
+ * only the cleaned look. A change-look reaches LATER issuances only (ADR 0311
+ * d.4).
+ */
+export function buildAppearancePayload(look: CredentialLook | undefined): Record<string, unknown> {
+  return { look: cleanLook(look) };
+}
+
+/** True when an update touches the look, so the caller posts the appearance act. */
+export function touchesAppearance(update: CatalogueUpdate): boolean {
+  return update.look !== undefined;
+}
+
+/** True when an update retires the entry, so the caller posts the retire act. */
+export function touchesRetire(update: CatalogueUpdate): boolean {
+  return update.retired === true;
 }

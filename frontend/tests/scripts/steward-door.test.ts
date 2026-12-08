@@ -18,7 +18,7 @@ import {
   fetchStewardChallenge,
   stewardBoundMessage,
   CHALLENGE_PATH,
-  ACCEPT_PATH,
+  DIRECTORY_CREDENTIALS_PATH,
   type StewardDoorDeps,
 } from 'src/lib/keri/steward/door';
 import { DoorRefused, DoorUnreachable, userFacingMessage } from 'src/lib/keri/steward/errors';
@@ -85,7 +85,7 @@ describe('openDoor', () => {
       if (url.endsWith(CHALLENGE_PATH)) {
         return new Response(JSON.stringify(challengeResponse), { status: 200 });
       }
-      expect(url).toBe(API_URL + ACCEPT_PATH);
+      expect(url).toBe(API_URL + DIRECTORY_CREDENTIALS_PATH);
       const sent = JSON.parse(init!.body as string);
       expect(sent).toEqual({
         proof: { aid: ORG_AID, challenge_id: 'nonce-123', response: '0BStubSignatureQb64' },
@@ -96,7 +96,7 @@ describe('openDoor', () => {
     });
 
     const handle = await openDoor(deps(fetchImpl as unknown as typeof fetch, signer.sign));
-    const result = await handle.post(ACCEPT_PATH, { said: 'ECredSaid', credential: '-cesr-bytes-' });
+    const result = await handle.post(DIRECTORY_CREDENTIALS_PATH, { said: 'ECredSaid', credential: '-cesr-bytes-' });
 
     expect(result).toEqual({ accepted: true });
     // Signed over the door the CHALLENGE named, not the act route (ADR 0236 §5).
@@ -141,7 +141,7 @@ describe('openDoor', () => {
     );
     const handle = await openDoor(deps(fetchImpl as unknown as typeof fetch, signer.sign));
 
-    const err = await handle.post(ACCEPT_PATH, { said: 'X', credential: 'y' }).catch((e) => e);
+    const err = await handle.post(DIRECTORY_CREDENTIALS_PATH, { said: 'X', credential: 'y' }).catch((e) => e);
     expect(err).toBeInstanceOf(DoorRefused);
     expect(err.status).toBe(401);
     expect(err.code).toBe('signature');
@@ -157,7 +157,7 @@ describe('openDoor', () => {
         : new Response('not json', { status: 400 }),
     );
     const handle = await openDoor(deps(fetchImpl as unknown as typeof fetch, signer.sign));
-    const err = await handle.post(ACCEPT_PATH, {}).catch((e) => e);
+    const err = await handle.post(DIRECTORY_CREDENTIALS_PATH, {}).catch((e) => e);
     expect(err).toBeInstanceOf(DoorRefused);
     expect(err.status).toBe(400);
     expect(err.code).toBe('refused');
@@ -170,7 +170,7 @@ describe('openDoor', () => {
       throw new TypeError('Failed to fetch');
     });
     const handle = await openDoor(deps(fetchImpl as unknown as typeof fetch, signer.sign));
-    await expect(handle.post(ACCEPT_PATH, {})).rejects.toBeInstanceOf(DoorUnreachable);
+    await expect(handle.post(DIRECTORY_CREDENTIALS_PATH, {})).rejects.toBeInstanceOf(DoorUnreachable);
   });
 });
 

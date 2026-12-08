@@ -46,7 +46,14 @@ vi.mock('src/lib/keri/steward/door', () => {
       return h.state.doorPostBehavior(route, payload);
     },
   }));
-  return { openDoor, ACCEPT_PATH: '/directory/accept', ROSTER_STATE_PATH: '/directory/roster/state' };
+  return {
+    openDoor,
+    DIRECTORY_CREDENTIALS_PATH: '/directory/credentials',
+    rosterStatePath: (aid: string, state: string) => {
+      const verb = state === 'suspended' ? 'suspend' : state === 'active' ? 'readmit' : 'removal';
+      return `/steward/members/${aid}/${verb}`;
+    },
+  };
 });
 
 vi.mock('src/lib/keri/client', () => {
@@ -168,8 +175,8 @@ describe('suspend / re-admit / remove roster states (#869)', () => {
     expect(ok).toBe(true);
     // Roster state written first (the reversible leg).
     expect(h.doorPosts).toContainEqual({
-      route: '/directory/roster/state',
-      payload: { aid: 'DMEMBER', state: 'suspended' },
+      route: '/steward/members/DMEMBER/suspend',
+      payload: {},
     });
     // Then the membership credential is revoked (held credentials go dormant).
     expect(revokeCredential).toHaveBeenCalledWith('ORGAID', 'EMEM');
@@ -200,14 +207,14 @@ describe('suspend / re-admit / remove roster states (#869)', () => {
     const ok = await useAdminActions().readmitMember('DMEMBER');
     expect(ok).toBe(true);
     expect(h.doorPosts).toContainEqual({
-      route: '/directory/roster/state',
-      payload: { aid: 'DMEMBER', state: 'active' },
+      route: '/steward/members/DMEMBER/readmit',
+      payload: {},
     });
     // A fresh Membership (role member) is issued.
     expect(issueCredential).toHaveBeenCalledTimes(1);
     expect(issueCredential.mock.calls[0]![4]).toMatchObject({ role: 'member' });
     // And it is pushed to the directory (spec §4.3).
-    expect(h.doorPosts.some((p) => p.route === '/directory/accept')).toBe(true);
+    expect(h.doorPosts.some((p) => p.route === '/directory/credentials')).toBe(true);
   });
 
   it('remove appends the `removed` roster state after revoking + soft-deleting', async () => {
@@ -217,8 +224,8 @@ describe('suspend / re-admit / remove roster states (#869)', () => {
     expect(revokeCredential).toHaveBeenCalledWith('ORGAID', 'EMEM');
     expect(vi.mocked(removeMemberAPI)).toHaveBeenCalledWith('DMEMBER', 'left the rohe');
     expect(h.doorPosts).toContainEqual({
-      route: '/directory/roster/state',
-      payload: { aid: 'DMEMBER', state: 'removed' },
+      route: '/steward/members/DMEMBER/removal',
+      payload: {},
     });
   });
 
@@ -237,8 +244,8 @@ describe('suspend / re-admit / remove roster states (#869)', () => {
     expect(revokeCredential).not.toHaveBeenCalled();
     expect(issueCredential).toHaveBeenCalledTimes(1);
     expect(h.doorPosts).toContainEqual({
-      route: '/directory/roster/state',
-      payload: { aid: 'DMEMBER', state: 'active' },
+      route: '/steward/members/DMEMBER/readmit',
+      payload: {},
     });
   });
 
@@ -253,8 +260,8 @@ describe('suspend / re-admit / remove roster states (#869)', () => {
     expect(revokeCredential).not.toHaveBeenCalled();
     expect(vi.mocked(removeMemberAPI)).toHaveBeenCalledWith('DMEMBER', 'moved on');
     expect(h.doorPosts).toContainEqual({
-      route: '/directory/roster/state',
-      payload: { aid: 'DMEMBER', state: 'removed' },
+      route: '/steward/members/DMEMBER/removal',
+      payload: {},
     });
   });
 
@@ -274,7 +281,7 @@ describe('suspend / re-admit / remove roster states (#869)', () => {
     const ok = await useAdminActions().removeMember('DMEMBER', 'EMEM', 'x');
     expect(ok).toBe(false);
     expect(vi.mocked(removeMemberAPI)).not.toHaveBeenCalled();
-    expect(h.doorPosts.some((p) => p.route === '/directory/roster/state')).toBe(false);
+    expect(h.doorPosts.some((p) => p.route === '/steward/members/DMEMBER/removal')).toBe(false);
   });
 
   it('suspend finds the membership past signify-ts\'s 25-row unfiltered cap', async () => {
