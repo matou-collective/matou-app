@@ -228,10 +228,15 @@
       :canChangeRole="canManageMembers && !!selectedMemberSharedProfile && (selectedMemberSharedProfile.aid as string) !== (identityStore.currentAID?.prefix || '')"
       :canRemoveMember="canManageMembers && !!selectedMemberSharedProfile && (selectedMemberSharedProfile.aid as string) !== (identityStore.currentAID?.prefix || '')"
       :isRemoving="isRemoving"
+      :canManageStatus="isIdssBackend && canManageMembers && !!selectedMemberSharedProfile && (selectedMemberSharedProfile.aid as string) !== (identityStore.currentAID?.prefix || '')"
+      :membershipStatus="selectedMemberStatus"
+      :isUpdatingStatus="isProcessing"
       @close="handleCloseModal"
       @approve="handleApprove"
       @decline="handleDecline"
       @remove="handleRemoveMember"
+      @suspend="handleSuspendMember"
+      @readmit="handleReadmitMember"
       @endorse="handleEndorse"
       @mark-attended="handleMarkAttended"
       @role-updated="handleRoleUpdated"
@@ -269,6 +274,8 @@ import {
   RotateCw,
   Loader2,
 } from 'lucide-vue-next';
+import { getCommunityDescriptor } from 'src/lib/clientConfig';
+import { BACKEND_KIND_IDSS } from 'src/lib/descriptor';
 import { useBackendEvents } from 'src/composables/useBackendEvents';
 import { useAdminAccess } from 'src/composables/useAdminAccess';
 import { useIsMobile } from 'src/composables/useIsMobile';
@@ -334,6 +341,8 @@ const {
   approveRegistration,
   declineRegistration,
   removeMember,
+  suspendMember,
+  readmitMember,
   clearError,
   runAdoptWitnesses,
 } = useAdminActions();
@@ -438,7 +447,7 @@ const showOverlay = computed(() =>
 );
 
 const overlayTitle = computed(() => {
-  if (isProcessing.value) return 'Issuing Membership Credential';
+  if (isProcessing.value) return statusActionLabel.value || 'Issuing Membership Credential';
   if (isEndorsing.value) return 'Issuing Endorsement';
   if (isMarkingAttended.value) return 'Recording Attendance';
   if (isInviting.value) return 'Creating Invitation';
@@ -514,6 +523,14 @@ async function refreshActivity() {
   }
 }
 const isRemoving = ref(false);
+// Whether this community is served by an IDSS gateway — gates the roster-state
+// controls (suspend / re-admit), which have no meaning on a Coa-only backend
+// (spec §11). Resolved once on mount from the descriptor.
+const isIdssBackend = ref(false);
+// A title for the progress overlay while a roster-state act runs (suspend /
+// re-admit go through isProcessing, so without this the overlay would show the
+// generic issuance title).
+const statusActionLabel = ref('');
 const selectedMember = ref<{ shared?: Record<string, unknown>; community?: Record<string, unknown> } | null>(null);
 
 // Reactively track the selected member's SharedProfile from the store.
@@ -537,6 +554,14 @@ const selectedMemberCommunityProfile = computed(() => {
   const aid = selectedMember.value?.shared?.aid as string;
   if (!aid) return selectedMember.value?.community;
   return findCommunityProfile({ data: { aid } } as Record<string, unknown>) || selectedMember.value?.community;
+});
+
+// The selected member's roster standing as the app mirrors it locally
+// (CommunityProfile.membershipStatus, written by suspend/re-admit). Defaults to
+// 'active' — a member with no mirrored status is live.
+const selectedMemberStatus = computed(() => {
+  const status = (selectedMemberCommunityProfile.value?.membershipStatus as string) || 'active';
+  return status === 'suspended' ? 'suspended' : 'active';
 });
 
 // Find matching PendingRegistration for the selected member (enables approve/decline buttons)
@@ -626,6 +651,13 @@ onMounted(async () => {
 
   // Query the org's witness state for the migration banner
   await refreshOrgWitnesses();
+
+  // Resolve the backend kind once — the roster-state controls (suspend /
+  // re-admit) only apply on an IDSS gateway (spec §11).
+  try {
+    const descriptor = await getCommunityDescriptor();
+    isIdssBackend.value = descriptor.backend_kind === BACKEND_KIND_IDSS;
+  } catch { /* no descriptor → treat as non-IDSS */ }
 
   // Poll for multisig rotation notifications (e.g., after being promoted to steward)
   startMultisigPolling(5000);
@@ -929,6 +961,40 @@ async function handleRemoveMember(aid: string, reason?: string) {
   if (success) {
     selectedMember.value = null;
     await profilesStore.loadCommunityProfiles();
+  }
+}
+
+// Refresh BOTH profile stores after a status change: the status chip and the
+// Suspend/Re-admit toggle read membershipStatus off the CommunityProfile, which
+// findCommunityProfile reads from communityReadOnlyProfiles — loading only
+// loadCommunityProfiles (SharedProfiles) would leave the toggle stale until the
+// SSE profile:updated broadcast converges.
+async function refreshMemberProfiles() {
+  await Promise.all([
+    profilesStore.loadCommunityProfiles(),
+    profilesStore.loadCommunityReadOnlyProfiles(),
+  ]);
+}
+
+async function handleSuspendMember(aid: string) {
+  clearError();
+  statusActionLabel.value = 'Suspending Member';
+  try {
+    const success = await suspendMember(aid);
+    if (success) await refreshMemberProfiles();
+  } finally {
+    statusActionLabel.value = '';
+  }
+}
+
+async function handleReadmitMember(aid: string) {
+  clearError();
+  statusActionLabel.value = 'Re-admitting Member';
+  try {
+    const success = await readmitMember(aid);
+    if (success) await refreshMemberProfiles();
+  } finally {
+    statusActionLabel.value = '';
   }
 }
 
