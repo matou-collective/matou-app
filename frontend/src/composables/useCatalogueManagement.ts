@@ -28,6 +28,8 @@ export function useCatalogueManagement() {
     error: admin.error,
     /** Create a new catalogue credential; returns the slug fixed at first create (§8 act 1). */
     createCatalogueCredential: admin.createCatalogueCredential,
+    /** Apply a partial update (name / description / criteria / look / retired) in one post (§8 acts 2–4). */
+    updateCatalogueCredential: admin.updateCatalogueCredential,
     /** Rename a catalogue credential — reaches later issuances only (§8 act 2). */
     renameCatalogueCredential: admin.renameCatalogueCredential,
     /** Change a catalogue credential's look — reaches later issuances only (§8 act 3). */

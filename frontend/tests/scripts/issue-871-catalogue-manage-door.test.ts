@@ -170,6 +170,23 @@ describe('create / rename / change-look / retire — one signed door post each (
     await retireCatalogueCredential('harvest-partner');
     expect(payloadFor('/credentials/catalogue/update')).toEqual({ slug: 'harvest-partner', retired: true });
   });
+
+  it('a combined edit (name + description + criteria + look) rides ONE update post', async () => {
+    const { updateCatalogueCredential } = useCatalogueManagement();
+    await updateCatalogueCredential('harvest-partner', {
+      displayName: 'Harvest Ally',
+      description: 'Now opens two doors.',
+      criteria: 'Active for a year.',
+      look: { icon: 'anchor' },
+    });
+    expect(payloadFor('/credentials/catalogue/update')).toEqual({
+      slug: 'harvest-partner',
+      display_name: 'Harvest Ally',
+      description: 'Now opens two doors.',
+      criteria: 'Active for a year.',
+      look: { icon: 'anchor' },
+    });
+  });
 });
 
 describe('delete (§8 act 5)', () => {

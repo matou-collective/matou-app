@@ -660,17 +660,24 @@ export function useAdminActions() {
     const schemaSaid = descriptor.schemas?.[slug]?.said;
     if (!schemaSaid) return [];
 
-    const creds = (await client.credentials().list({ limit: 500 })) as Array<{
-      sad: { d: string; s: string; a?: { i?: string } };
-      status?: { et?: string };
-    }>;
+    // Page through the whole credential list — delete-with-revoke must see EVERY
+    // holder, so a community past one page cannot have an entry removed while a
+    // live credential it issued stays unrevoked.
+    const PAGE = 200;
     const holders: Array<{ aid: string; said: string }> = [];
-    for (const c of creds) {
-      if (c.sad.s !== schemaSaid) continue;
-      if (c.status?.et === 'rev' || c.status?.et === 'brv') continue;
-      const aid = c.sad.a?.i;
-      if (!aid) continue;
-      holders.push({ aid, said: c.sad.d });
+    for (let skip = 0; ; skip += PAGE) {
+      const page = (await client.credentials().list({ skip, limit: PAGE })) as Array<{
+        sad: { d: string; s: string; a?: { i?: string } };
+        status?: { et?: string };
+      }>;
+      for (const c of page) {
+        if (c.sad.s !== schemaSaid) continue;
+        if (c.status?.et === 'rev' || c.status?.et === 'brv') continue;
+        const aid = c.sad.a?.i;
+        if (!aid) continue;
+        holders.push({ aid, said: c.sad.d });
+      }
+      if (page.length < PAGE) break;
     }
     return holders;
   }
@@ -2102,6 +2109,7 @@ export function useAdminActions() {
     revokeCatalogueCredential,
     listMemberCatalogueCredentials,
     createCatalogueCredential,
+    updateCatalogueCredential,
     renameCatalogueCredential,
     changeCatalogueCredentialLook,
     retireCatalogueCredential,

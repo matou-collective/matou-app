@@ -183,8 +183,8 @@ import CredentialLookMark from './CredentialLookMark.vue';
 import CreateCredentialDialog from './CreateCredentialDialog.vue';
 import { useCatalogueManagement } from 'src/composables/useCatalogueManagement';
 import { useCatalogueStore } from 'src/stores/catalogue';
-import type { CatalogueEntry } from 'src/lib/descriptor';
-import type { CatalogueDraft } from 'src/lib/keri/steward/catalogueManage';
+import type { CatalogueEntry, CredentialLook } from 'src/lib/descriptor';
+import type { CatalogueDraft, CatalogueUpdate } from 'src/lib/keri/steward/catalogueManage';
 
 const props = defineProps<{ show: boolean }>();
 const emit = defineEmits<{ (e: 'close'): void }>();
@@ -194,12 +194,21 @@ const {
   isProcessing,
   error,
   createCatalogueCredential,
-  renameCatalogueCredential,
-  changeCatalogueCredentialLook,
+  updateCatalogueCredential,
   listCatalogueCredentialHolders,
   deleteCatalogueCredential,
   clearError,
 } = useCatalogueManagement();
+
+/** Structural look comparison (key-order insensitive, unlike JSON.stringify). */
+function looksEqual(a: CredentialLook, b: CredentialLook): boolean {
+  return (
+    (a.icon ?? '') === (b.icon ?? '') &&
+    (a.background ?? '') === (b.background ?? '') &&
+    (a.image?.url ?? '') === (b.image?.url ?? '') &&
+    (a.image?.digest ?? '') === (b.image?.digest ?? '')
+  );
+}
 
 const entries = computed<CatalogueEntry[]>(() => catalogue.entries);
 const existingSlugs = computed(() => catalogue.entries.map((e) => e.slug));
@@ -243,15 +252,26 @@ async function onCreate(draft: CatalogueDraft) {
 async function onSave(slug: string, draft: CatalogueDraft) {
   editorError.value = null;
   const entry = editingEntry.value;
+  if (!entry) return;
+  // One partial update carrying only the fields that actually changed — a
+  // rename, a new description/criteria and a change-look all ride the same post
+  // (ADR 0311 d.4: reaches later issuances only), and an unchanged field is
+  // never sent so it cannot clobber the record.
+  const update: CatalogueUpdate = {};
+  if (draft.displayName.trim() !== entry.displayName) update.displayName = draft.displayName;
+  if (draft.description.trim() !== (entry.description ?? '')) update.description = draft.description;
+  if ((draft.criteria ?? '').trim() !== (entry.criteria ?? '')) update.criteria = draft.criteria;
+  if (!looksEqual(draft.look, entry.look)) update.look = draft.look;
+
+  if (Object.keys(update).length === 0) {
+    // Nothing changed — close without a misleading "updated" and without a
+    // no-op door post.
+    showEditor.value = false;
+    editingEntry.value = null;
+    return;
+  }
   try {
-    // Rename and change-look are separate partial updates (ADR 0311 d.4): send
-    // only what changed so neither clobbers the other.
-    if (entry && draft.displayName.trim() !== entry.displayName) {
-      await renameCatalogueCredential(slug, draft.displayName);
-    }
-    if (entry && JSON.stringify(draft.look) !== JSON.stringify(entry.look)) {
-      await changeCatalogueCredentialLook(slug, draft.look);
-    }
+    await updateCatalogueCredential(slug, update);
     Notify.create({ type: 'positive', message: 'Credential updated.' });
     await catalogue.refresh();
     showEditor.value = false;

@@ -166,25 +166,38 @@ const imageUrlInput = ref(props.modelValue.image?.url ?? '');
 const verifying = ref(false);
 const imageError = ref<string | null>(null);
 
+// `mode` is LOCAL UI state the steward drives — it is NOT re-derived from the
+// look on our own emits, or switching to Icon/Image (whose mark is empty until
+// a choice is made) would snap straight back to logo and trap the picker. We
+// only re-sync it when the model is reset from OUTSIDE (the dialog opening a
+// different entry), tracked by the self-emit guard below.
+let selfEmit = false;
 watch(
   () => props.modelValue,
   (look) => {
-    mode.value = modeOf(look);
     imageUrlInput.value = look.image?.url ?? '';
+    if (selfEmit) {
+      selfEmit = false;
+      return;
+    }
+    mode.value = modeOf(look);
   },
 );
 
 function emitLook(next: CredentialLook) {
+  selfEmit = true;
   emit('update:modelValue', next);
 }
 
 function setMode(next: Mode) {
   mode.value = next;
   imageError.value = null;
-  // Switching mode clears the other mark field so a look never carries both.
-  if (next === 'logo') emitLook({ ...stripMark(props.modelValue) });
-  else if (next === 'icon') emitLook({ ...stripMark(props.modelValue), icon: props.modelValue.icon });
-  else emitLook({ ...stripMark(props.modelValue), image: props.modelValue.image });
+  // Switching mode clears the OTHER mark so a look never carries both an icon
+  // and an image; the current mode's mark (if already chosen) is preserved.
+  const base = stripMark(props.modelValue);
+  if (next === 'icon' && props.modelValue.icon) base.icon = props.modelValue.icon;
+  else if (next === 'image' && props.modelValue.image) base.image = props.modelValue.image;
+  emitLook(base);
 }
 
 /** A look with its mark (icon + image) removed, keeping the background. */
