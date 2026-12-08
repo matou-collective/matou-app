@@ -53,7 +53,7 @@
           <!-- Progress stepper (shown once steward upgrade starts) -->
           <div v-if="upgradeStarted" class="modal-body p-4">
             <p class="text-sm text-black/70 mb-4">
-              Upgrading <strong>{{ memberName }}</strong> to <strong>{{ selectedRole }}</strong>
+              {{ progressVerb }} <strong>{{ memberName }}</strong> to <strong>{{ selectedRole }}</strong>
             </p>
 
             <div class="space-y-3">
@@ -83,6 +83,13 @@
               </div>
             </div>
 
+            <!-- Cancelled promotion (#872): a neutral notice, not an error. -->
+            <div v-if="wasCancelled" data-test="role-cancelled-notice" class="mt-4 p-3 bg-secondary border border-border rounded-lg">
+              <p class="text-sm text-black/70">
+                Promotion cancelled — {{ memberName }} was not made a steward.
+              </p>
+            </div>
+
             <!-- Error during upgrade -->
             <div v-if="error" class="mt-4 p-3 bg-destructive/10 border border-destructive/20 rounded-lg">
               <p class="text-sm text-destructive">{{ error }}</p>
@@ -106,6 +113,14 @@
               :title="stewardBlockedReason || undefined"
             >
               Confirm
+            </button>
+            <button
+              v-if="canCancel"
+              data-test="cancel-promotion-btn"
+              @click="handleCancel"
+              class="flex-1 px-4 py-2.5 text-sm rounded-lg border border-destructive/40 text-destructive hover:bg-destructive/10 transition-colors"
+            >
+              Cancel promotion
             </button>
             <button
               v-if="upgradeStarted && !isUpdating"
@@ -145,7 +160,7 @@ const emit = defineEmits<{
   (e: 'role-updated', role: string): void;
 }>();
 
-const { upgradeMemberToSteward, reissueMembershipCredential, error: adminError } = useAdminActions();
+const { upgradeMemberToSteward, demoteSteward, cancelRotation, reissueMembershipCredential, error: adminError } = useAdminActions();
 
 const rolePolicyStore = useRolePolicyStore();
 void rolePolicyStore.load();
@@ -199,6 +214,12 @@ const upgradeStarted = ref(false);
 const upgradeComplete = ref(false);
 const error = ref<string | null>(null);
 
+// Cancel a pending promotion (#872): the AbortController is live only during
+// a steward upgrade's between-rounds wait. Aborting stops before round 2
+// commits, leaving the group at its pre-round-2 key state.
+const cancelController = ref<AbortController | null>(null);
+const wasCancelled = ref(false);
+
 // Steward upgrades run the full multisig + credential re-issue flow; plain
 // role changes are credential-backed too (issue #20 item 3) but skip the
 // multisig steps, so the stepper only shows the credential steps.
@@ -218,16 +239,34 @@ const CREDENTIAL_STEPS: UpgradeStep[] = [
   { id: 'issue', label: 'Issuing new credential', status: 'pending' },
   { id: 'role', label: 'Updating role', status: 'pending' },
 ];
+// Demotion (#872): the reverse rotation drops the steward from the group AID
+// first, then the credential is re-issued at the non-steward role.
+const DEMOTE_STEPS: UpgradeStep[] = [
+  { id: 'resolve', label: 'Resolving steward identity', status: 'pending' },
+  { id: 'demote', label: 'Removing from stewards (reverse rotation)', status: 'pending' },
+  { id: 'revoke', label: 'Revoking old credential', status: 'pending' },
+  { id: 'issue', label: 'Issuing new credential', status: 'pending' },
+  { id: 'role', label: 'Updating role', status: 'pending' },
+];
 
 const upgradeSteps = reactive<UpgradeStep[]>([...STEWARD_STEPS]);
 
-function setStepsFor(isStewardRole: boolean) {
-  upgradeSteps.splice(
-    0,
-    upgradeSteps.length,
-    ...(isStewardRole ? STEWARD_STEPS : CREDENTIAL_STEPS).map(s => ({ ...s })),
-  );
+type ChangeKind = 'promote' | 'demote' | 'credential';
+
+function setStepsFor(kind: ChangeKind) {
+  const steps = kind === 'promote' ? STEWARD_STEPS : kind === 'demote' ? DEMOTE_STEPS : CREDENTIAL_STEPS;
+  upgradeSteps.splice(0, upgradeSteps.length, ...steps.map(s => ({ ...s })));
 }
+
+// A current steward being moved to a non-steward role is a demotion: it must
+// run the reverse rotation, not just re-issue the credential (#872).
+const isDemotion = computed(
+  () => STEWARD_ROLES.includes(props.currentRole) && !STEWARD_ROLES.includes(selectedRole.value),
+);
+
+const progressVerb = computed(() =>
+  isDemotion.value ? 'Demoting' : STEWARD_ROLES.includes(selectedRole.value) ? 'Upgrading' : 'Updating',
+);
 
 function stepClass(index: number) {
   const step = upgradeSteps[index];
@@ -249,6 +288,7 @@ const stepMap: Record<string, string> = {
   'Inviting steward (round 1)...': 'invite',
   'Waiting for steward to accept...': 'wait',
   'Promoting steward to signer (round 2)...': 'promote',
+  'Removing steward (reverse rotation)...': 'demote',
   'Revoking old credential...': 'revoke',
   'Issuing new credential...': 'issue',
   'Complete': 'done',
@@ -279,18 +319,39 @@ watch(() => props.show, (isOpen) => {
     error.value = null;
     upgradeStarted.value = false;
     upgradeComplete.value = false;
+    wasCancelled.value = false;
+    cancelController.value = null;
     resetSteps();
   }
 });
+
+// The cancel window is a PROMOTION's between-rounds wait (#872): cancelling
+// before round 2 leaves the group at its pre-round-2 state, which the promotion
+// path can resume/re-align from. A two-party demotion is a single rotation with
+// no between-wallet wait, so it is not cancellable (aborting after the acting
+// steward pre-rotated would strand the group).
+const canCancel = computed(
+  () => upgradeStarted.value && isUpdating.value
+    && upgradeSteps.some(s => s.id === 'wait' && s.status === 'active'),
+);
+
+function handleCancel() {
+  // The app-wide shared controller is the one threaded into the promotion
+  // wait; abort the local one too (they are linked) for belt-and-braces.
+  cancelRotation();
+  cancelController.value?.abort();
+}
 
 async function handleConfirm() {
   if (selectedRole.value === props.currentRole || props.stewardBlockedReason) return;
 
   isUpdating.value = true;
   error.value = null;
+  wasCancelled.value = false;
 
   const isStewardRole = STEWARD_ROLES.includes(selectedRole.value);
-  setStepsFor(isStewardRole);
+  const kind: ChangeKind = isStewardRole ? 'promote' : isDemotion.value ? 'demote' : 'credential';
+  setStepsFor(kind);
 
   try {
     // Every role change is credential-backed (issue #20 item 3): the membership
@@ -305,20 +366,42 @@ async function handleConfirm() {
     // backend REST path in sync.)
     upgradeStarted.value = true;
     upgradeSteps[0].status = 'active';
-    const ok = isStewardRole
-      ? await upgradeMemberToSteward(props.memberAid, selectedRole.value, advanceStep)
-      : await reissueMembershipCredential(props.memberAid, selectedRole.value, advanceStep);
+    let ok: boolean;
+    if (kind === 'promote') {
+      // Hold a cancel handle for the between-rounds wait (#872).
+      cancelController.value = new AbortController();
+      ok = await upgradeMemberToSteward(props.memberAid, selectedRole.value, advanceStep, { signal: cancelController.value.signal });
+    } else if (kind === 'demote') {
+      ok = await demoteSteward(props.memberAid, selectedRole.value, advanceStep);
+    } else {
+      ok = await reissueMembershipCredential(props.memberAid, selectedRole.value, advanceStep);
+    }
 
     if (!ok) {
-      // Mark remaining pending steps as errors. The role was NOT changed —
-      // credential and profile still consistently assert the old role.
+      // A cancel may come from this modal's own button OR app-wide (the
+      // dashboard PendingRotationNotice calls cancelRotation()): detect both —
+      // the local controller's abort, or the composable's cancellation message
+      // (promotion OR demotion).
+      const msg = adminError.value ?? '';
+      const cancelled = (cancelController.value?.signal.aborted ?? false)
+        || msg.startsWith('Promotion cancelled');
+      // Mark remaining pending steps: a cancel is not a failure, so its active
+      // step reverts to pending rather than painting red.
       for (const step of upgradeSteps) {
-        if (step.status === 'active') step.status = 'error';
+        if (step.status === 'active') step.status = cancelled ? 'pending' : 'error';
+      }
+      if (cancelled) {
+        // The promotion was cancelled before round 2 — no role change applied.
+        wasCancelled.value = true;
+        error.value = null;
+        return;
       }
       // A steward refusal (e.g. not joined / behind the witnesses) says why.
-      error.value = adminError.value ?? (isStewardRole
+      error.value = adminError.value ?? (kind === 'promote'
         ? 'Steward upgrade failed. No role change was applied — the member keeps their previous role and credential.'
-        : 'Credential re-issue failed. No role change was applied — the member keeps their previous role and credential.');
+        : kind === 'demote'
+          ? 'Demotion failed. No role change was applied — the member keeps their previous role and credential.'
+          : 'Credential re-issue failed. No role change was applied — the member keeps their previous role and credential.');
       return;
     }
 
@@ -345,6 +428,7 @@ async function handleConfirm() {
       : err instanceof Error ? err.message : 'Failed to update role';
   } finally {
     isUpdating.value = false;
+    cancelController.value = null;
   }
 }
 

@@ -138,6 +138,12 @@
             :pending-count="orgActInbox.pending.value"
             :affected="skippedAffected"
           />
+          <SoloStewardNudge
+            v-if="isSteward && orgSignerCount !== undefined"
+            :signer-count="orgSignerCount"
+            :org-aid="orgGroupAid"
+            @invite="showInviteModal = true"
+          />
           <div
             v-if="isSteward && (pollingError || unreachableApplicants.length > 0 || expiredRegistrations.length > 0)"
             class="card registration-alert"
@@ -282,6 +288,7 @@ import { useIsMobile } from 'src/composables/useIsMobile';
 import { buildHeaderStats } from 'src/pages/dashboardHeaderStats';
 import { useOrgWitnessState } from 'src/composables/useOrgWitnessState';
 import WitnessAdoptionBanner from 'src/components/dashboard/WitnessAdoptionBanner.vue';
+import SoloStewardNudge from 'src/components/dashboard/SoloStewardNudge.vue';
 import StewardInboxNotice, { type AffectedMember } from 'src/components/dashboard/StewardInboxNotice.vue';
 import { useKERINotificationService } from 'src/composables/useKERINotificationService';
 import { fetchOrgConfig } from 'src/api/config';
@@ -347,7 +354,12 @@ const {
   runAdoptWitnesses,
 } = useAdminActions();
 
-const { hasWitnesses: orgHasWitnesses, refresh: refreshOrgWitnesses } = useOrgWitnessState();
+const {
+  hasWitnesses: orgHasWitnesses,
+  signerCount: orgSignerCount,
+  orgAid: orgGroupAid,
+  refresh: refreshOrgWitnesses,
+} = useOrgWitnessState();
 
 // Peer stewards' issues/revokes replayed promptly; Approve gated until this
 // steward's app has joined, synced and adopted the org registry.
@@ -1027,6 +1039,9 @@ function handleRoleUpdated(newRole: string) {
   if (selectedMember.value?.community) {
     (selectedMember.value.community as Record<string, unknown>).role = newRole;
   }
+  // A promote/demote changed the group's signer set — re-read it so the
+  // solo-steward nudge appears/disappears without a reload (#872).
+  void refreshOrgWitnesses();
 }
 </script>
 

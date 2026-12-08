@@ -47,6 +47,19 @@ export class NotSignerYet extends StewardRefusal {
 }
 
 /**
+ * A pending rotation the steward chose to cancel (idss ADR 0311 d.13, #872):
+ * the promotion was aborted during the between-rounds wait, before round 2
+ * committed. Not a failure — the group is simply left at its pre-round-2 key
+ * state. Callers catch this to report "cancelled" rather than an error.
+ */
+export class RotationCancelled extends Error {
+  constructor(detail = 'promotion cancelled before it completed') {
+    super(detail);
+    this.name = new.target.name;
+  }
+}
+
+/**
  * The steward door refused the signed act (idss ADR 0311 d.8). The gateway
  * verifies the signature against the community group AID's CURRENT signing keys,
  * so the most common honest refusal is a proof signed by a rotated-out signer —

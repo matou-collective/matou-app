@@ -2,7 +2,7 @@
  * Composable for admin actions on registrations
  * Provides approve, decline, and message functionality
  */
-import { ref } from 'vue';
+import { ref, readonly } from 'vue';
 import { Notify } from 'quasar';
 import { useKERIClient } from 'src/lib/keri/client';
 import { isLikelyCredentialSaid } from 'src/lib/keri/said';
@@ -26,12 +26,52 @@ import { resolveIssuingRegistry, resolveOrgRegistryId } from 'src/lib/keri/regis
 import { pushHistoryWhenSigner } from 'src/lib/keri/steward/promotionHistory';
 import { findActiveIssuedCredentialSaid, isCredentialRevoked, type WalletCredential } from 'src/lib/keri/notifications';
 import { secureStorage } from 'src/lib/secureStorage';
-import { NotJoined, DoorRefused, userFacingMessage } from 'src/lib/keri/steward/errors';
+import { NotJoined, RotationCancelled, DoorRefused, userFacingMessage } from 'src/lib/keri/steward/errors';
 import { openDoor, ACCEPT_PATH, ROSTER_STATE_PATH, type RosterState } from 'src/lib/keri/steward/door';
 
 // Membership credential schema — the coa-shared Mātou fallback. An IDSS
 // community names its OWN Membership schema in the descriptor; every issuance
 // and member lookup below resolves it via resolveMembershipSchema (#615).
+/**
+ * App-wide pending-rotation state (idss ADR 0311 d.13, #872). A rotation
+ * (promote or demote) holds the org group AID between its rounds; this marker
+ * is module-scoped so EVERY useAdminActions() caller in the app shares it —
+ * which is what makes the two issue clauses real:
+ *
+ *   - "a second rotation is refused while one waits" — upgrade/demote refuse to
+ *     start while `pendingRotation` is set, so two surfaces (or two modals)
+ *     can't both pre-rotate the admin key and fork the group;
+ *   - "any steward may cancel a pending rotation" — any surface in the app can
+ *     call `cancelRotation()` to abort the shared controller, not only the
+ *     modal session that started it (the dashboard draws a cancel notice).
+ *
+ * Cross-DEVICE visibility (a different steward's wallet) is the steward door's
+ * shared roster (#867); without it there is no shared rotation state across
+ * wallets, so this coordinates within the one app the rotation runs in.
+ */
+export interface PendingRotation {
+  kind: 'promote' | 'demote';
+  targetAid: string;
+  targetName?: string;
+  startedAt: number;
+}
+const pendingRotationState = ref<PendingRotation | null>(null);
+let pendingRotationController: AbortController | null = null;
+
+/** Abort the in-flight rotation's between-rounds wait. Returns false if none. */
+function cancelRotation(): boolean {
+  if (!pendingRotationController) return false;
+  pendingRotationController.abort();
+  return true;
+}
+
+/** Why a new rotation is refused while one is already in flight. */
+function rotationBusyMessage(p: PendingRotation): string {
+  const who = p.targetName || `${p.targetAid.slice(0, 12)}…`;
+  const act = p.kind === 'promote' ? 'promotion' : 'demotion';
+  return `A ${act} of ${who} is already in progress — cancel it or wait for it to finish before starting another.`;
+}
+
 export const MEMBERSHIP_SCHEMA_SAID = 'ECg6npd1vQ5mEnoLrsK7DG72gHJXklSa61Ybh559wZOI';
 export const ENDORSEMENT_SCHEMA_SAID = 'EIefouRuIuoi9ZtnW3BOCSVeXQSt8k3uJLvmYHfvNPOE';
 export const EVENT_ATTENDANCE_SCHEMA_SAID = 'ELhtmIAF5uZp40VJ08P7LJ_A4JH53ybWdvkSA3L-Sw2J';
@@ -1332,12 +1372,31 @@ export function useAdminActions() {
     stewardAid: string,
     newRole: string,
     onStep?: (step: string) => void,
+    opts: { signal?: AbortSignal } = {},
   ): Promise<boolean> {
     const client = keriClient.getSignifyClient();
     if (!client) {
       console.error('[AdminActions] No SignifyClient for steward upgrade');
       return false;
     }
+
+    // "A second rotation is refused while one waits" (#872): refuse to start a
+    // promotion while any rotation holds the group between rounds.
+    if (pendingRotationState.value) {
+      error.value = rotationBusyMessage(pendingRotationState.value);
+      return false;
+    }
+
+    // The shared controller every surface can cancel (#872). An opts.signal
+    // from the originating modal is linked in so its own Cancel button still
+    // works alongside the app-wide cancelRotation().
+    const controller = new AbortController();
+    pendingRotationController = controller;
+    if (opts.signal) {
+      if (opts.signal.aborted) controller.abort();
+      else opts.signal.addEventListener('abort', () => controller.abort(), { once: true });
+    }
+    pendingRotationState.value = { kind: 'promote', targetAid: stewardAid, startedAt: Date.now() };
 
     isProcessing.value = true;
     processingStep.value = 'Preparing...';
@@ -1460,7 +1519,12 @@ export function useAdminActions() {
         // --- Step 2b: Wait for the steward's frontend to accept and rotate ---
         processingStep.value = 'Waiting for steward to accept...';
         onStep?.('Waiting for steward to accept...');
-        await keriClient.waitForMemberRotation(stewardAid, expectedStewardSn, { timeoutMs: 5 * 60_000 });
+        // The between-rounds wait is the cancel window (#872): aborting here
+        // throws RotationCancelled, so round 2 never commits and the group is
+        // left at its pre-round-2 key state. The signal is the app-wide shared
+        // controller, so any steward surface — not only the originating modal —
+        // can cancel via cancelRotation().
+        await keriClient.waitForMemberRotation(stewardAid, expectedStewardSn, { timeoutMs: 5 * 60_000, signal: controller.signal });
 
         // --- Step 2c: Round 2 — admin pre-rotates again, member becomes signer ---
         processingStep.value = 'Promoting steward to signer (round 2)...';
@@ -1504,12 +1568,143 @@ export function useAdminActions() {
       console.log('[AdminActions] Steward upgrade complete');
       return true;
     } catch (err) {
+      if (err instanceof RotationCancelled) {
+        // The steward cancelled during the between-rounds wait (#872): round 2
+        // never committed, so the member was NOT promoted. Not an error.
+        console.log('[AdminActions] Steward promotion cancelled before it completed');
+        error.value = 'Promotion cancelled — the member was not made a steward.';
+        return false;
+      }
       console.error('[AdminActions] Failed to upgrade steward:', err);
       error.value = userFacingMessage(err);
       return false;
     } finally {
       isProcessing.value = false;
       processingStep.value = '';
+      if (pendingRotationController === controller) {
+        pendingRotationController = null;
+        pendingRotationState.value = null;
+      }
+    }
+  }
+
+  /**
+   * Demote a steward (idss ADR 0311 d.13, #872): the reverse of
+   * {@link upgradeMemberToSteward}. Drops the steward's key from the org group
+   * AID (a single reverse rotation), then re-issues the member their Membership
+   * credential at the non-steward role — ordering rotation-then-credential
+   * exactly as the promotion orders it.
+   *
+   * Sync-before-act is mandatory: start from the witnessed group KEL with every
+   * peer steward's act applied, or the reverse rotation forks the group (the
+   * same guard promote uses). The 1-of-1 floor is enforced below (the KERI
+   * client refuses to leave the group with no signer) — the last steward is
+   * refused outright.
+   *
+   * NOTE (#868 dependency): ADR 0311 d.13 also revokes the Administrator
+   * credential the promotion issued, floor-gated through the steward door
+   * (§5.3 — you cannot demote the last Administrator). Issuing/revoking the
+   * Administrator credential and the door floor-ask are #868's; until they
+   * land, promotion carries the steward role on the Membership credential and
+   * this demotion reverts it there. When #868 lands, the Administrator revoke
+   * (floor-gated) is appended here after the reverse rotation.
+   *
+   * @param stewardAid - Personal AID prefix of the steward to demote
+   * @param newRole - Non-steward role to re-issue Membership at (default 'Member')
+   */
+  async function demoteSteward(
+    stewardAid: string,
+    newRole = 'Member',
+    onStep?: (step: string) => void,
+  ): Promise<boolean> {
+    const client = keriClient.getSignifyClient();
+    if (!client) {
+      console.error('[AdminActions] No SignifyClient for steward demotion');
+      return false;
+    }
+
+    // "A second rotation is refused while one waits" (#872) — a demotion is a
+    // group rotation too, so it shares the one in-flight marker with promote.
+    // A two-party demotion is a SINGLE rotation with no between-wallet wait, so
+    // it is not cancellable: pendingRotationController stays null
+    // (cancelRotation() is a no-op during a demote), which is correct —
+    // aborting after the acting steward pre-rotated would strand the group.
+    if (pendingRotationState.value) {
+      error.value = rotationBusyMessage(pendingRotationState.value);
+      return false;
+    }
+    pendingRotationController = null;
+    pendingRotationState.value = { kind: 'demote', targetAid: stewardAid, startedAt: Date.now() };
+
+    isProcessing.value = true;
+    processingStep.value = 'Preparing...';
+    error.value = null;
+
+    try {
+      processingStep.value = 'Resolving steward identity...';
+      onStep?.('Resolving steward identity...');
+      console.log(`[AdminActions] Demoting steward ${stewardAid.slice(0, 12)}... from org multisig`);
+
+      const orgAidPrefix = await getOrgAidName();
+      // Sync-before-act: the demotion rotates this wallet's key, after which an
+      // unapplied act signed under the old key state can't be replayed. Same
+      // fork guard the promotion uses.
+      await keriClient.syncGroupFromWitnesses(orgAidPrefix);
+      const { useOrgActInbox } = await import('src/composables/useOrgActInbox');
+      const inbox = useOrgActInbox();
+      await inbox.drain();
+      if (inbox.pending.value > 0) {
+        throw new Error(`Changes from other stewards not applied yet — try again (${inbox.lastError.value ?? `${inbox.pending.value} pending`})`);
+      }
+
+      const aids = await client.identifiers().list();
+      const orgAid = aids.aids?.find((a: { prefix: string }) => a.prefix === orgAidPrefix);
+      const orgName = orgAid?.name;
+      if (!orgName) throw new Error('Could not find org AID name');
+
+      const personalAid = aids.aids?.find((a: { prefix: string; name: string }) =>
+        a.prefix !== orgAidPrefix && !a.name?.includes('org')
+      );
+      if (!personalAid) throw new Error('Could not find admin personal AID');
+      if (personalAid.prefix === stewardAid) {
+        throw new Error('A steward cannot demote themselves — ask another steward.');
+      }
+
+      // Resolve the demoted steward so currentGroupSigners can read its key
+      // state and attribute it to the group's signing keys.
+      const cesrUrl = keriClient.getCesrUrl();
+      if (cesrUrl) {
+        await keriClient.resolveOOBI(`${cesrUrl}/oobi/${stewardAid}`, undefined, 30000);
+      }
+
+      // --- Step 1: reverse rotation — drop the steward's key from the group ---
+      processingStep.value = 'Removing steward (reverse rotation)...';
+      onStep?.('Removing steward (reverse rotation)...');
+      await keriClient.removeMemberFromOrgMultisig(orgName, stewardAid, personalAid.name);
+      console.log('[AdminActions] Steward removed from org multisig');
+
+      // --- Steps 2-3: re-issue Membership at the non-steward role (revoke the
+      // steward-role credential + issue a member one), ordered rotation-then-
+      // credential exactly as the promotion orders it. ---
+      const reissued = await reissueMembershipCredential(stewardAid, newRole, onStep);
+      if (!reissued) throw new Error('Credential re-issue failed during steward demotion');
+
+      onStep?.('Complete');
+      console.log('[AdminActions] Steward demotion complete');
+      return true;
+    } catch (err) {
+      console.error('[AdminActions] Failed to demote steward:', err);
+      error.value = userFacingMessage(err);
+      return false;
+    } finally {
+      isProcessing.value = false;
+      processingStep.value = '';
+      // Only one rotation runs at a time (the concurrency guard refuses a
+      // second), so this demotion owns the marker — clear it unconditionally
+      // (a ref proxies its object value, so an identity check would never
+      // match the raw marker).
+      pendingRotationController = null;
+      pendingRotationState.value = null;
     }
   }
 
@@ -1872,6 +2067,10 @@ export function useAdminActions() {
     approveRegistration,
     addStewardToOrgMultisig,
     upgradeMemberToSteward,
+    demoteSteward,
+    // #872: app-wide pending-rotation state + cancel, shared across surfaces.
+    pendingRotation: readonly(pendingRotationState),
+    cancelRotation,
     reissueMembershipCredential,
     pushIssuedCredential,
     issueCatalogueCredential,

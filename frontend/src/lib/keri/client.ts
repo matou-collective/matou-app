@@ -21,7 +21,7 @@ import { parseCesrStream, filterKelMessages, mergeKelMessages } from 'src/lib/ke
 import { selectGroupKelPushTargets } from 'src/lib/keri/groupKelPush';
 import { syncGroup, type GroupSyncDeps } from 'src/lib/keri/steward/groupSync';
 import { ensureOrgRegistry, type AdoptionDeps } from 'src/lib/keri/steward/registryAdoption';
-import { NotJoined } from 'src/lib/keri/steward/errors';
+import { NotJoined, RotationCancelled } from 'src/lib/keri/steward/errors';
 import type { SentLedger } from 'src/lib/keri/steward/replicate';
 
 export interface AIDInfo {
@@ -426,12 +426,15 @@ export class KERIClient {
    * @param targetSn - Sequence number to wait for (as a hex string, e.g. '1')
    * @param opts.timeoutMs - Total timeout (default 5 minutes)
    * @param opts.intervalMs - Poll interval (default 3 seconds)
+   * @param opts.signal - Abort the wait (steward cancelled the rotation, #872).
+   *   Throws RotationCancelled rather than timing out, so the caller can stop
+   *   before round 2 commits and leave the group at its pre-round-2 key state.
    * @throws if timeout elapses before target sn is reached
    */
   async waitForMemberRotation(
     aidPrefix: string,
     targetSn: string,
-    opts: { timeoutMs?: number; intervalMs?: number } = {},
+    opts: { timeoutMs?: number; intervalMs?: number; signal?: AbortSignal } = {},
   ): Promise<void> {
     if (!this.client) throw new Error('Not initialized');
     const timeoutMs = opts.timeoutMs ?? 5 * 60_000;
@@ -439,8 +442,16 @@ export class KERIClient {
     const targetSnInt = parseInt(targetSn, 16);
     const deadline = Date.now() + timeoutMs;
     let lastSeen: string | undefined;
+    const cancelled = () => {
+      if (opts.signal?.aborted) {
+        throw new RotationCancelled(
+          `wait for ${aidPrefix.slice(0, 12)}... to reach sn=${targetSn} cancelled`,
+        );
+      }
+    };
 
     while (Date.now() < deadline) {
+      cancelled();
       try {
         await this.ensureConnected();
         const op = await this.client.keyStates().query(aidPrefix, targetSn, undefined);
@@ -455,8 +466,10 @@ export class KERIClient {
         // keyStates().query throws while the KEL hasn't caught up yet — that's expected
         console.log(`[KERIClient] waitForMemberRotation: not yet (lastSeen=${lastSeen}, err=${err instanceof Error ? err.message : err})`);
       }
+      cancelled();
       await new Promise(r => setTimeout(r, intervalMs));
     }
+    cancelled();
     throw new Error(
       `Timed out waiting for ${aidPrefix.slice(0, 12)}... to reach sn=${targetSn} (last seen: ${lastSeen ?? 'none'})`,
     );
@@ -2552,6 +2565,149 @@ export class KERIClient {
     // (keri/app/grouping.py Counselor → cgms). Reaching this line already
     // implies the round-2 rotation is fully witnessed.
     console.log('[KERIClient] addMemberRound2 complete');
+  }
+
+  /**
+   * Reverse rotation (idss ADR 0311 d.13, #872): remove a steward from the org
+   * group AID. The inverse of the two-round add — but a single group rotation,
+   * because the DEMOTED steward need not participate. The remaining signers
+   * advance to their pre-committed next keys (exactly as a co-signer does for
+   * an add) and the group rotates to a key set that simply omits the demoted
+   * steward's key; dropping it from `states`/`rstates` rotates it out.
+   *
+   * Refuses to leave the group with no signer and refuses to touch smids[0]
+   * (the founding admin, whose position carries the signing-index convention):
+   * the caller never demotes itself (the UI gates self-action) and the last
+   * steward is refused outright (the 1-of-1 floor lives one layer up).
+   *
+   * Scope (#872): the two-party demotion — the acting steward demotes the one
+   * other steward, leaving itself the sole signer. A demotion that would leave
+   * OTHER co-signers behind is refused: the remaining co-signers would each
+   * have to rotate in lockstep (as in the add path), and a co-signer that
+   * fails to rotate AFTER the acting steward has pre-rotated would strand the
+   * group with no in-app re-align recovery. That multi-steward ceremony needs
+   * the live multi-wallet validation the two-party acceptance does not cover.
+   *
+   * @param groupName - Local alias of the group AID
+   * @param demotedAidPrefix - Prefix of the steward AID to drop from the signers
+   * @param masterAidName - Local alias of the acting steward's personal AID
+   */
+  async removeMemberFromOrgMultisig(
+    groupName: string,
+    demotedAidPrefix: string,
+    masterAidName: string,
+  ): Promise<void> {
+    if (!this.client) throw new Error('Not initialized');
+    await this.ensureConnected();
+    console.log(`[KERIClient] removeMemberFromOrgMultisig: drop ${demotedAidPrefix.slice(0, 12)} from ${groupName}`);
+
+    // Guard: org must have witnesses, same as the add path.
+    const groupBefore = await this.client.identifiers().get(groupName);
+    const groupWits = (groupBefore.state as { b?: string[] })?.b ?? [];
+    if (groupWits.length === 0) {
+      throw new Error(
+        `Group "${groupName}" was created without witnesses (toad=0) and cannot be rotated.`,
+      );
+    }
+
+    // (a) Who signs today, in the group's key order, before anybody rotates.
+    const masterBefore = await this.client.identifiers().get(masterAidName);
+    const signersBefore = await this.currentGroupSigners(groupName, [masterBefore.prefix, demotedAidPrefix]);
+    if (signersBefore[0]?.aid !== masterBefore.prefix) {
+      throw new Error(
+        `Acting steward ${masterBefore.prefix.slice(0, 12)}... is not the first signer of "${groupName}" ` +
+        `(found ${signersBefore[0]?.aid.slice(0, 12)}...). smids order carries the signing indices and ` +
+        'smids[0] is the founding admin by convention, so rotating from here is not safe.',
+      );
+    }
+    // Is the target even a signer? Check this BEFORE the 1-of-1 floor so a
+    // holder of a stale steward-role credential who never (or no longer) signs
+    // can still be demoted: the reverse rotation is a no-op (idempotent — also
+    // the resume path after an interrupted demotion whose rotation landed but
+    // whose credential step did not), and the caller goes on to revert the
+    // credential. Only an ACTUAL sole signer trips the floor.
+    const demoted = signersBefore.find((s) => s.aid === demotedAidPrefix);
+    if (!demoted) {
+      console.log(`[KERIClient] removeMemberFromOrgMultisig: ${demotedAidPrefix.slice(0, 12)}... is not a signer of "${groupName}"; nothing to rotate`);
+      return;
+    }
+    // The 1-of-1 floor BEFORE the self-check: a sole signer is necessarily the
+    // acting steward (signersBefore[0] === master, enforced above), so a
+    // single-signer group means "you are the last steward". Give that reason,
+    // not the self-demotion one.
+    if (signersBefore.length <= 1) {
+      throw new Error(
+        `Group "${groupName}" has a single steward — a demotion would leave it with no signer. ` +
+        'Promote a second steward first (the solo-steward nudge).',
+      );
+    }
+    if (demoted.aid === masterBefore.prefix) {
+      throw new Error('A steward cannot demote themselves — ask another steward.');
+    }
+
+    // Everyone who stays, admin first; the demoted steward is simply absent.
+    const remaining = signersBefore.filter((s) => s.aid !== demotedAidPrefix);
+    const coSigners = remaining.slice(1);
+
+    // Conservative multi-steward refusal (#872): if demoting would leave OTHER
+    // co-signers behind, refuse. Those co-signers would each have to rotate in
+    // lockstep after the acting steward pre-rotates (step b), and a co-signer
+    // that fails to rotate would strand the group with no in-app re-align
+    // recovery (addMemberRound2's re-align is two-party only). The two-party
+    // demotion — acting steward + the one demoted steward, zero co-signers
+    // remaining — is the acceptance scope and the only case allowed here; it
+    // needs no co-signer rotation, so there is no strand-on-failure window.
+    if (coSigners.length > 0) {
+      throw new Error(
+        `Demoting ${demotedAidPrefix.slice(0, 12)}... from "${groupName}" would leave ` +
+        `${coSigners.length} other steward(s) as co-signer(s). Demotion from a group with three or ` +
+        'more stewards is not yet supported from the app — it needs a multi-wallet rotation ceremony. ' +
+        'Demote down to two stewards one at a time, or use manual KERI recovery.',
+      );
+    }
+    console.log(
+      `[KERIClient] removeMemberFromOrgMultisig: ${signersBefore.length} signer(s), ` +
+      `keeping ${remaining.length} (acting steward becomes the sole signer)`,
+    );
+
+    // (b) Pre-rotate master so its pre-committed next key becomes current.
+    await this.rotatePersonalAid(masterAidName);
+    const masterAid = await this.client.identifiers().get(masterAidName);
+
+    // (c) Group rotation: only the acting steward remains (two-party demotion),
+    //     so there are no co-signers to rotate — the demoted steward is simply
+    //     dropped from states/rstates. This is a single rotation with no
+    //     between-wallet wait, so there is nothing to cancel partway.
+    const masterState = await this.keyStateOf(masterAid.prefix);
+    const rot = await this.client.identifiers().rotate(groupName, {
+      states: [masterState],
+      rstates: [masterState],
+    });
+    await this.awaitGroupRotationOp(await rot.op(), 'removeMemberFromOrgMultisig');
+    const rotSn = this.rotationSn(rot);
+    if (rotSn) await this.awaitGroupKeyState(groupBefore.prefix, rotSn, 'removeMemberFromOrgMultisig');
+
+    // (e) In the two-party demotion there are no remaining co-signers to carry
+    //     the rotation to (recipients is empty); the demoted steward learns its
+    //     key was dropped on its next witness sync. The push stays guarded for
+    //     when the multi-steward path is lifted.
+    const recipients = coSigners.map((s) => s.aid);
+    await this.resolveViaWitnesses(groupBefore.prefix);
+    if (recipients.length > 0) {
+      await this.pushGroupKelToRecipients(groupBefore.prefix, recipients);
+      const smids = [masterState.i as string, ...coSigners.map((s) => s.aid)];
+      await this.sendMultisigRotExn(
+        masterAidName,
+        groupName,
+        groupBefore.prefix,
+        { serder: rot.serder, sigs: rot.sigs },
+        smids,
+        smids,
+        recipients,
+        'round-1',
+      );
+    }
+    console.log('[KERIClient] removeMemberFromOrgMultisig complete');
   }
 
   /**
