@@ -4,10 +4,14 @@
  * spec §5).
  *
  * The load-bearing guard this ticket turns on is `readFloorAnswer`'s
- * **default-deny**: the floor ask is non-skippable and any non-"ok" answer —
- * "last one", an empty body, an unrecognised shape — refuses. The integrated
- * revoke test (issue-868-revoke-floor) pins that a refused answer means
- * `revokeCredential` is never called; this test pins the reading itself.
+ * **default-deny**: the floor ask is non-skippable and any non-"live" answer —
+ * an already-revoked credential, an empty body, an unrecognised shape — refuses.
+ * The integrated revoke test (issue-868-revoke-floor) pins that a refused answer
+ * means `revokeCredential` is never called; this test pins the reading itself.
+ *
+ * The 200 shape is the landed idss #2381 `keriawire.RevocationCheckView`
+ * (`{ state: "live" | "revoked" }`); a `409` refusal never reaches the reader
+ * (the door client throws `DoorRefused`), so it is not exercised here.
  */
 import { describe, it, expect } from 'vitest';
 import {
@@ -15,7 +19,7 @@ import {
   resolveCatalogueSchema,
   buildCatalogueAttributes,
   offerableForIssue,
-  revokeCheckPath,
+  REVOKE_CHECK_PATH,
 } from 'src/lib/keri/steward/catalogueIssue';
 import { ADMINISTRATOR_SLUG, MEMBERSHIP_SLUG, type CatalogueEntry } from 'src/lib/descriptor';
 
@@ -24,35 +28,29 @@ const ADMIN_SAID = 'EAdminSchemaSaid000000000000000000000000000';
 const CUSTOM_SAID = 'ECustomSchemaSaid00000000000000000000000000';
 
 describe('readFloorAnswer (default-deny)', () => {
-  it('allows ONLY an explicit ok that is not also flagged last', () => {
-    expect(readFloorAnswer({ ok: true }).allowed).toBe(true);
-    expect(readFloorAnswer({ decision: 'ok' }).allowed).toBe(true);
-    expect(readFloorAnswer({ ok: true, last: true }).allowed).toBe(false);
+  it('allows ONLY an explicit live state', () => {
+    expect(readFloorAnswer({ state: 'live' }).allowed).toBe(true);
+    expect(readFloorAnswer({ state: 'LIVE' }).allowed).toBe(true);
+    expect(readFloorAnswer({ state: 'revoked' }).allowed).toBe(false);
   });
 
-  it('refuses a "last one" answer and surfaces the gateway message', () => {
-    const a = readFloorAnswer({ last: true, message: 'Whakatōhea has only one Administrator left.' });
+  it('refuses an already-revoked credential with a sensible message', () => {
+    const a = readFloorAnswer({ state: 'revoked' });
     expect(a.allowed).toBe(false);
-    expect(a.message).toBe('Whakatōhea has only one Administrator left.');
+    expect(a.message).toMatch(/already been revoked/i);
+    // The gateway's own words win when it supplies a message.
+    const b = readFloorAnswer({ state: 'revoked', message: 'That credential was revoked on 3 Jan.' });
+    expect(b.message).toBe('That credential was revoked on 3 Jan.');
   });
 
   it('refuses every ambiguous / malformed shape (no silent proceed)', () => {
-    for (const resp of [null, undefined, {}, 'ok', 42, { ok: 'true' }, { decision: 'maybe' }, { allowed: true }]) {
+    for (const resp of [null, undefined, {}, 'live', 42, { state: 'maybe' }, { live: true }, { allowed: true }]) {
       expect(readFloorAnswer(resp).allowed).toBe(false);
     }
   });
 
-  it('reads the last-one shapes the contract might land ("last"/"last_one"/last flag)', () => {
-    expect(readFloorAnswer({ decision: 'last' }).allowed).toBe(false);
-    expect(readFloorAnswer({ decision: 'last_one' }).allowed).toBe(false);
-    expect(readFloorAnswer({ last_one: true }).allowed).toBe(false);
-    // A refusal with no message still shows a sensible default (the steward
-    // learns WHY, never a blank).
-    expect(readFloorAnswer({ last: true }).message).toMatch(/last Administrator/i);
-  });
-
   it('pins the floor route under api_url (idss #2381, behind the door)', () => {
-    expect(revokeCheckPath('administrator')).toBe('/steward/credentials/administrator/revoke-check');
+    expect(REVOKE_CHECK_PATH).toBe('/steward/credentials/revoke/check');
   });
 });
 

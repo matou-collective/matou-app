@@ -29,7 +29,7 @@ import {
   catalogueRetirePath,
   catalogueDeletePath,
 } from 'src/lib/keri/steward/catalogueManage';
-import { revokeCheckPath } from 'src/lib/keri/steward/catalogueIssue';
+import { REVOKE_CHECK_PATH } from 'src/lib/keri/steward/catalogueIssue';
 import {
   IDSS_STEWARD_DOOR_ROUTES,
   matchesIdssRoute,
@@ -54,7 +54,7 @@ const APP_DOOR_CALLS: Array<{ method: 'GET' | 'POST'; path: string; what: string
   { method: 'POST', path: catalogueAppearancePath(SLUG), what: 'change catalogue look' },
   { method: 'POST', path: catalogueRetirePath(SLUG), what: 'retire catalogue credential' },
   { method: 'POST', path: catalogueDeletePath(SLUG), what: 'delete catalogue credential' },
-  { method: 'POST', path: revokeCheckPath('administrator'), what: 'last-Administrator floor check (#2381)' },
+  { method: 'POST', path: REVOKE_CHECK_PATH, what: 'last-Administrator floor check (#2381)' },
 ];
 
 describe('steward-door routes are pinned to the idss gateway contract (#883)', () => {
@@ -94,7 +94,7 @@ describe('steward-door routes are pinned to the idss gateway contract (#883)', (
     expect(catalogueAppearancePath('x')).toBe('/steward/credentials/x/appearance');
     expect(catalogueRetirePath('x')).toBe('/steward/credentials/x/retire');
     expect(catalogueDeletePath('x')).toBe('/steward/credentials/x/delete');
-    expect(revokeCheckPath('administrator')).toBe('/steward/credentials/administrator/revoke-check');
+    expect(REVOKE_CHECK_PATH).toBe('/steward/credentials/revoke/check');
   });
 
   it('maps each roster state to its membership verb route', () => {

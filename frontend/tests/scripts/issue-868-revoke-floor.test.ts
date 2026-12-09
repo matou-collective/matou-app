@@ -5,24 +5,29 @@
  * #868, spec §5).
  *
  * The ticket's load-bearing guard is pinned here: the floor ask is
- * non-skippable, so a "last one" answer — AND an unreachable door — means
- * `revokeCredential` is NEVER called. A plain "ok" proceeds; a non-Administrator
- * revoke skips the floor ask entirely.
+ * non-skippable, so a `409` refusal (last_administrator) — AND an unreachable
+ * door — means `revokeCredential` is NEVER called. A `200 {state: "live"}`
+ * proceeds; a non-Administrator revoke skips the floor ask entirely.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { DoorRefused } from 'src/lib/keri/steward/errors';
 
 const MEMBERSHIP_SAID = 'EMembershipSchemaSaid00000000000000000000000';
 
 // --- Door mock: a controllable openDoor whose post records routes and answers
-//     the floor check with whatever the test set. The shared mutable state is
-//     created with vi.hoisted so the hoisted vi.mock factory can reach it. ---
+//     the floor check with whatever the test set. `floorThrows` lets a test make
+//     the floor-check post reject (the gateway's `409` refusal), as the real
+//     door client does. The shared mutable state is created with vi.hoisted so
+//     the hoisted vi.mock factory can reach it. ---
 const door = vi.hoisted(() => ({
-  floorResponse: { ok: true } as unknown,
+  floorResponse: { state: 'live' } as unknown,
+  floorThrows: null as unknown,
   doorThrows: false,
   postedRoutes: [] as string[],
 }));
-// idss #2381 — the floor check keyed by the credential slug, behind the door.
-const REVOKE_CHECK_PATH = '/steward/credentials/administrator/revoke-check';
+// idss #2381 — the landed floor check: a single static route, the slug rides
+// the body, not the path.
+const REVOKE_CHECK_PATH = '/steward/credentials/revoke/check';
 const DIRECTORY_CREDENTIALS_PATH = '/directory/credentials';
 
 vi.mock('src/lib/keri/steward/door', () => ({
@@ -34,7 +39,11 @@ vi.mock('src/lib/keri/steward/door', () => ({
     return {
       post: vi.fn(async (route: string) => {
         door.postedRoutes.push(route);
-        return route.endsWith('/revoke-check') ? door.floorResponse : {};
+        if (route.endsWith('/revoke/check')) {
+          if (door.floorThrows) throw door.floorThrows;
+          return door.floorResponse;
+        }
+        return {};
       }),
     };
   }),
@@ -118,7 +127,8 @@ import { useCredentialIssuance } from 'composables/useCredentialIssuance';
 const MEMBER = 'DMEMBER000000000000000000000000000000000000';
 
 beforeEach(() => {
-  door.floorResponse = { ok: true };
+  door.floorResponse = { state: 'live' };
+  door.floorThrows = null;
   door.doorThrows = false;
   door.postedRoutes.length = 0;
   issueCredential.mockClear();
@@ -127,14 +137,29 @@ beforeEach(() => {
 });
 
 describe('revokeCatalogueCredential — the last-Administrator floor ask (§5.3)', () => {
-  it('"last one" refuses: the floor is asked and NOTHING is signed', async () => {
-    door.floorResponse = { last: true, message: 'Whakatōhea has only one Administrator — it cannot be revoked.' };
+  it('a 409 last_administrator refuses: the floor is asked and NOTHING is signed', async () => {
+    door.floorThrows = new DoorRefused(
+      409,
+      'last_administrator',
+      'Whakatōhea has only one Administrator — it cannot be revoked.',
+    );
     const { revokeCatalogueCredential } = useCredentialIssuance();
 
     const result = await revokeCatalogueCredential({ slug: 'administrator', said: 'EADMINCRED', memberAid: MEMBER });
 
     expect(result.outcome).toBe('floor');
     expect(result).toMatchObject({ message: expect.stringMatching(/only one Administrator/) });
+    expect(door.postedRoutes).toContain(REVOKE_CHECK_PATH);
+    expect(revokeCredential).not.toHaveBeenCalled();
+  });
+
+  it('an already-revoked credential (200 state: revoked) refuses — nothing is signed', async () => {
+    door.floorResponse = { state: 'revoked' };
+    const { revokeCatalogueCredential } = useCredentialIssuance();
+
+    const result = await revokeCatalogueCredential({ slug: 'administrator', said: 'EADMINCRED', memberAid: MEMBER });
+
+    expect(result.outcome).toBe('floor');
     expect(door.postedRoutes).toContain(REVOKE_CHECK_PATH);
     expect(revokeCredential).not.toHaveBeenCalled();
   });
@@ -159,8 +184,8 @@ describe('revokeCatalogueCredential — the last-Administrator floor ask (§5.3)
     expect(revokeCredential).not.toHaveBeenCalled();
   });
 
-  it('"ok" proceeds: the floor is asked, THEN the revoke is signed and pushed', async () => {
-    door.floorResponse = { ok: true };
+  it('"live" proceeds: the floor is asked, THEN the revoke is signed and pushed', async () => {
+    door.floorResponse = { state: 'live' };
     const { revokeCatalogueCredential } = useCredentialIssuance();
 
     const result = await revokeCatalogueCredential({ slug: 'administrator', said: 'EADMINCRED', memberAid: MEMBER });
