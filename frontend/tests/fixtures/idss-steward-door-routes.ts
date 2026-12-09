@@ -51,13 +51,15 @@ export const IDSS_STEWARD_DOOR_ROUTES: readonly IdssRoute[] = [
   { method: 'POST', template: '/steward/credentials/{slug}/retire', source: 'idip_steward_catalogue.go' },
   { method: 'POST', template: '/steward/credentials/{slug}/delete', source: 'idip_steward_catalogue.go' },
 
-  // idss #2381 (pending) — the last-Administrator revoke floor check, moving
-  // behind the door from its operator-only home. The exact route is not yet
-  // settled on the idss side; this repo ruled it under ADR 0174 (#883) to the
-  // credentials-namespace pattern above, flagged pending so it re-points in one
-  // place when #2381 merges. The floor reader is default-deny, so a mismatch
-  // refuses the revoke (never wrongly permits it) — the guard fails safe.
-  { method: 'POST', template: '/steward/credentials/{slug}/revoke-check', source: 'idip_steward_catalogue.go (#2381, pending)' },
+  // internal/controlapi/idip_steward_floor.go (idss #2381) — the
+  // last-Administrator revoke floor check, landed behind the door from its
+  // operator-only home. The gateway reuses its existing operator-route handler
+  // and wire types (`keriawire.RevocationCheckRequest`/`View`), so the slug
+  // rides the request BODY (`{said, slug?, aid?}`), not the path, and the route
+  // is a single static path. On `200 {state}` the app reads the answer; a `409`
+  // problem (`last_administrator`, …) refuses. The floor reader is default-deny,
+  // so a mismatch refuses the revoke (never wrongly permits it) — fails safe.
+  { method: 'POST', template: '/steward/credentials/revoke/check', source: 'idip_steward_floor.go' },
 ] as const;
 
 /**

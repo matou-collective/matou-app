@@ -18,22 +18,22 @@ import { ADMINISTRATOR_SLUG, MEMBERSHIP_SLUG, type CatalogueEntry, type Credenti
 /**
  * The last-Administrator floor route, relative to the descriptor's `api_url`
  * (= `.../api/v1/idip`), posted through the steward door BEFORE any revoke of
- * the Administrator credential is signed (spec §5.3). The gateway answers "ok"
- * or "last one"; the app holds no copy of the floor ("one answer for every
- * wallet"). The body carries `{said, holder}` — the slug keys the route path.
+ * the Administrator credential is signed (spec §5.3). The gateway either serves
+ * the credential's TEL state (`200 {state}`) or refuses with an RFC 7807 problem
+ * (`409 last_administrator` for the sole live Administrator, also the
+ * Automation-owner guard and `revoked`/unreachable reasons). The app holds no
+ * copy of the floor ("one answer for every wallet").
  *
- * idss #2381 moves this check behind the steward door from its operator-only
- * home; the exact route is pending #2381's merge. This repo ruled it under
- * ADR 0174 (#883) to the credentials-namespace pattern idss #2297 settles for
- * the other catalogue acts (`/steward/credentials/{slug}/…`), flagged
- * `pending #2381` in the route fixture so it re-points in one place when #2381
- * lands. The floor reader is default-deny, so a path mismatch REFUSES the
- * revoke (never wrongly permits it) — the guard fails safe.
- * idss source: `internal/controlapi/idip_steward_catalogue.go` (#2381, pending).
+ * idss #2381 landed this check behind the steward door from its operator-only
+ * home. It is NOT the credentials-namespace guess this repo ruled under ADR 0174
+ * (#883): the gateway reuses its existing operator-route handler and wire types,
+ * so the slug rides the request **body** (`keriawire.RevocationCheckRequest`),
+ * not the path, and the route is a single static path. The floor reader is
+ * default-deny, so a path mismatch REFUSES the revoke (never wrongly permits
+ * it) — the guard fails safe.
+ * idss source: `internal/controlapi/idip_steward_floor.go` (#2381).
  */
-export function revokeCheckPath(slug: string): string {
-  return `/steward/credentials/${encodeURIComponent(slug)}/revoke-check`;
-}
+export const REVOKE_CHECK_PATH = '/steward/credentials/revoke/check';
 
 /** The gateway's answer to the floor ask, read defensively (snake_case on the wire). */
 export interface FloorAnswer {
@@ -48,28 +48,27 @@ function isRecord(v: unknown): v is Record<string, unknown> {
 }
 
 /**
- * Read the door's floor answer. The gate is **default-deny**: `allowed` is true
- * only when the gateway says so unambiguously (`ok: true`, or `decision: "ok"`)
- * AND does not also flag "last one". Every other shape — a "last one", an empty
- * body, an unrecognised answer — is refused, so an ambiguous or malformed answer
- * can never be mistaken for permission (spec §5.3 guard). The caller treats a
- * thrown / unreachable door the same way: refuse, never proceed.
+ * Read the door's floor answer from the landed idss #2381 `200` shape
+ * (`keriawire.RevocationCheckView` = `{ state: "live" | "revoked" }`). The gate
+ * is **default-deny**: `allowed` is true ONLY when the gateway reports the
+ * credential still live (`state: "live"`) — a revoke is permitted only against a
+ * credential that is actually there to revoke. Every other shape — an already
+ * `revoked` credential, an empty body, an unrecognised answer — is refused, so
+ * an ambiguous or malformed answer can never be mistaken for permission (spec
+ * §5.3 guard). A `409` refusal (last_administrator, Automation-owner, etc.)
+ * never reaches here: the door client throws `DoorRefused`, which the caller
+ * catches and also treats as refuse. An unreachable door is refused the same
+ * way: refuse, never proceed.
  */
 export function readFloorAnswer(resp: unknown): FloorAnswer {
   if (!isRecord(resp)) return { allowed: false, message: '' };
-  const decision = typeof resp.decision === 'string' ? resp.decision.toLowerCase() : '';
-  const isLast =
-    resp.last === true ||
-    resp.last_one === true ||
-    decision === 'last' ||
-    decision === 'last_one' ||
-    decision === 'last-one';
-  const allowed = !isLast && (resp.ok === true || decision === 'ok');
+  const state = typeof resp.state === 'string' ? resp.state.toLowerCase() : '';
+  const allowed = state === 'live';
   const gatewayMsg = typeof resp.message === 'string' ? resp.message.trim() : '';
   const message = gatewayMsg
     ? gatewayMsg
-    : isLast
-      ? 'This is the last Administrator — revoking it would leave the community with no administrators.'
+    : state === 'revoked'
+      ? 'This credential has already been revoked.'
       : '';
   return { allowed, message };
 }

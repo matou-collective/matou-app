@@ -13,7 +13,7 @@ import { getCommunityDescriptor, getMembershipSchemaSaid, getCredentialCatalogue
 import { BACKEND_KIND_IDSS, ADMINISTRATOR_SLUG, MEMBERSHIP_SLUG, type CatalogueEntry } from 'src/lib/descriptor';
 import { IDSS_STEWARD_APP_ROLE } from 'src/lib/spaces/steward';
 import {
-  revokeCheckPath,
+  REVOKE_CHECK_PATH,
   readFloorAnswer,
   resolveCatalogueSchema,
   buildCatalogueAttributes,
@@ -453,14 +453,16 @@ export function useAdminActions() {
    * adds a gate BEFORE signing a revoke of the **Administrator** credential:
    *
    *   - Ask the last-Administrator floor through the door
-   *     (`POST /steward/credentials/{slug}/revoke-check`, idss #2381). The
-   *     gateway answers "ok" or "last one"; the app holds no copy of the floor
-   *     ("one answer for every wallet").
-   *   - On "last one" — or ANY non-"ok" answer, including an unreachable door —
+   *     (`POST /steward/credentials/revoke/check`, idss #2381) with the slug and
+   *     holder AID in the body. The gateway serves the credential's state
+   *     (`200 {state: "live"|"revoked"}`) or refuses with a `409` problem
+   *     (`last_administrator`, …); the app holds no copy of the floor ("one
+   *     answer for every wallet").
+   *   - On a refusal — or ANY non-"live" answer, including an unreachable door —
    *     the app REFUSES and shows the gateway's reason; nothing is signed. The
-   *     floor ask is non-skippable: a non-"ok" answer is NEVER "proceed" (the
+   *     floor ask is non-skippable: a non-"live" answer is NEVER "proceed" (the
    *     ticket's load-bearing guard, pinned by a unit test).
-   *   - On "ok", sign the revoke, then re-push the (now revoked) credential state
+   *   - On "live", sign the revoke, then re-push the (now revoked) credential state
    *     to the directory through the door so the directory reflects the drop.
    *
    * The floor check applies to the Administrator slug specifically; revoking any
@@ -492,7 +494,7 @@ export function useAdminActions() {
         try {
           const descriptor = await getCommunityDescriptor();
           const door = await openStewardDoor(descriptor.api_url ?? '');
-          const resp = await door.post(revokeCheckPath(slug), { said, holder: memberAid });
+          const resp = await door.post(REVOKE_CHECK_PATH, { said, slug, aid: memberAid });
           answer = readFloorAnswer(resp);
         } catch (err) {
           // An unreachable / refusing door is treated as REFUSE, never proceed

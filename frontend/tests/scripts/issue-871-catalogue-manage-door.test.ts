@@ -30,7 +30,7 @@ vi.mock('src/lib/keri/steward/door', () => ({
   openDoor: vi.fn(async () => ({
     post: vi.fn(async (route: string, payload: unknown) => {
       door.posted.push({ route, payload });
-      return route.endsWith('/revoke-check') ? door.floorResponse : {};
+      return route.endsWith('/revoke/check') ? door.floorResponse : {};
     }),
   })),
 }));
