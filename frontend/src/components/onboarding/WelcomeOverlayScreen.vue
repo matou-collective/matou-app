@@ -174,6 +174,7 @@ import { useAppStore } from 'stores/app';
 import { useKERIClient } from 'src/lib/keri/client';
 import { getMembershipSchemaSaid } from 'src/lib/clientConfig';
 import { hasMembershipCredential } from 'src/lib/membership';
+import { useSpaceFallback, type SpaceFallbackAction } from 'src/composables/useSpaceFallback';
 import { setBackendIdentity, getSyncStatus, getProfiles } from 'src/lib/api/client';
 import { secureStorage } from 'src/lib/secureStorage';
 import { version as appVersion } from '../../../package.json';
@@ -439,6 +440,27 @@ function stopSyncPolling() {
   }
 }
 
+/**
+ * The message a FAILED community-space check shows (#887). When the descriptor
+ * named no spaces yet, name the real cause — a steward is told setting them up
+ * didn't finish (door unreachable/refused, or the new spaces aren't reachable
+ * yet); a non-steward is told to wait for a steward. Otherwise keep the original
+ * wording (the gateway genuinely has spaces recorded, or no content layer, so a
+ * missing space really is a backend-configuration matter).
+ */
+function communitySpaceFailureMessage(
+  spacesNotCreatedYet: boolean,
+  action: SpaceFallbackAction | null,
+): string {
+  if (!spacesNotCreatedYet) {
+    return 'No community space found — your backend may need reconfiguration';
+  }
+  if (action?.action === 'none' && action.reason === 'not-steward') {
+    return "This community's spaces haven't been set up yet. Please wait for a steward to create them, then tap Retry.";
+  }
+  return "This community's spaces haven't been set up yet. Setting them up didn't finish — check your connection, then tap Retry.";
+}
+
 async function runRecoveryChecks() {
   // Check 1: Identity recovered — already true (we're on this screen)
   const identityCheck = findCheck('identity');
@@ -498,6 +520,49 @@ async function runRecoveryChecks() {
   // so retry with backoff.
   const communityCheck = findCheck('community');
   communityCheck.status = 'checking';
+
+  // First-steward space-creation fallback (#534, #887). On a gateway whose
+  // descriptor carries a content layer but names no space IDs, the community's
+  // spaces have not been created yet. Run the SAME fallback the boot path uses
+  // (the shared useSpaceFallback composable) here, BEFORE the community-space
+  // check: a wallet that holds a steward credential creates and records the
+  // three spaces so an in-app recover → dashboard succeeds in one run instead
+  // of only after an app restart. The fallback looks at the steward credential
+  // itself, so the credential is now consulted before the space verdict on this
+  // path (it used to be the last check).
+  //
+  // The fallback NEVER pre-empts the community-space check — a descriptor can
+  // carry a non-empty `anysync` block with no recorded space IDs yet still have
+  // a reachable community space (the coa-shared / dev config-server document
+  // whose `community.aid` is blank, so no wallet is a steward of it). So we run
+  // the fallback, remember whether the descriptor named no spaces, and only turn
+  // that into the reworded failure message if the access check below actually
+  // FAILS — otherwise every such wallet would dead-end even when its space is
+  // reachable. A failed check against a no-spaces descriptor then says the
+  // spaces aren't created yet (a steward is told setting-up didn't finish; a
+  // non-steward is told to wait for a steward), not "reconfigure your backend".
+  let spacesNotCreatedYet = false;
+  let fallbackAction: SpaceFallbackAction | null = null;
+  try {
+    fallbackAction = await useSpaceFallback().run();
+    if (fallbackAction.action === 'fallback') {
+      // The descriptor had a content layer and no recorded spaces, and this
+      // wallet is a steward: it created / joined (or tried to). Either way the
+      // descriptor named no spaces.
+      console.log('[WelcomeOverlay] Space-creation fallback:', fallbackAction.result.outcome);
+      spacesNotCreatedYet = true;
+    } else if (fallbackAction.reason === 'not-steward') {
+      // Content layer present, no spaces recorded, and this wallet is not a
+      // steward of the community — only the `create-fallback` posture reports
+      // this reason, so the descriptor names no spaces.
+      spacesNotCreatedYet = true;
+    }
+  } catch (err) {
+    // Best-effort, exactly as on the boot path — a fallback failure must never
+    // break the recovery checks. Fall through to the community-space check.
+    console.warn('[WelcomeOverlay] Space-creation fallback deferred:', err);
+  }
+
   try {
     let hasAccess = false;
     for (let attempt = 0; attempt < 6; attempt++) {
@@ -515,7 +580,7 @@ async function runRecoveryChecks() {
       communityCheck.status = 'passed';
     } else {
       communityCheck.status = 'failed';
-      communityCheck.error = 'No community space found — your backend may need reconfiguration';
+      communityCheck.error = communitySpaceFailureMessage(spacesNotCreatedYet, fallbackAction);
       return;
     }
   } catch {

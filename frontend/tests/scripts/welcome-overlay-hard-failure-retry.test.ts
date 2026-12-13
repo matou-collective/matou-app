@@ -83,6 +83,14 @@ vi.mock('src/lib/keri/client', () => ({
   }),
 }));
 
+// The first-steward space-creation fallback (#887) now runs inside the recovery
+// checks before the community-space check. This test exercises the hard-failure
+// Retry, not the fallback, so stub it to the inert "spaces already recorded"
+// posture — a no-op that leaves the existing flow unchanged.
+vi.mock('src/composables/useSpaceFallback', () => ({
+  useSpaceFallback: () => ({ run: async () => ({ action: 'none', reason: 'already-recorded' }) }),
+}));
+
 const HARD_FAILURE = { success: false, error: 'Network error' };
 const OK = { success: true, peerId: 'peer', privateSpaceId: 'sp' };
 
