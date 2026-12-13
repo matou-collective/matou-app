@@ -12,18 +12,21 @@ import { test, expect, Page } from './fixtures';
 // is told creating them didn't finish (not "reconfigure your backend"), and a
 // non-steward is told to wait for a steward.
 //
-// This e2e runs against the fixture test env, whose community is founded WITH
-// its three spaces recorded in the descriptor. The recover flow (the fixture
-// accounts log in via "recover identity") therefore exercises the new fallback
-// invocation in its inert `already-recorded` posture: it must be a no-op that
-// leaves the recovery checks landing on the dashboard exactly as before — the
-// no-regression half of this fix. The spaces=false branches (the steward's
-// one-run create→dashboard, and the non-steward "wait for a steward" message)
-// are pinned by the Vitest unit suite
-// (tests/scripts/welcome-overlay-space-fallback.test.ts), which can simulate a
-// content-layer-present / no-spaces descriptor; a live proof needs a
-// mid-founding idss gateway (idss #2600) and is noted as live verification in
-// the PR.
+// This e2e runs against the fixture test env, whose community space is
+// reachable. The recover flow (the fixture accounts log in via "recover
+// identity") therefore exercises the new fallback invocation on a reachable
+// community: whatever the descriptor's posture (spaces recorded, or a
+// content-layer-with-no-IDs coa-shared document), the fallback must NOT
+// pre-empt the community-space check — the check passes and the wallet reaches
+// the dashboard exactly as before. This is the no-regression half of the fix
+// (the one the review flagged: a non-steward whose space is reachable must not
+// dead-end on "wait for a steward"). The spaces=false branches (the steward's
+// one-run create→dashboard, the non-steward "wait for a steward" message on an
+// UNREACHABLE space, and the reworded steward-didn't-finish message) are pinned
+// by the Vitest unit suite (tests/scripts/welcome-overlay-space-fallback.test.ts),
+// which simulates a content-layer-present / no-spaces descriptor with the access
+// check failing; a live proof needs a mid-founding idss gateway (idss #2600) and
+// is noted as live verification in the PR.
 
 async function enterCommunity(page: Page) {
   await page
