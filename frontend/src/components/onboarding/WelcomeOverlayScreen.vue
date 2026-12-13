@@ -174,6 +174,7 @@ import { useAppStore } from 'stores/app';
 import { useKERIClient } from 'src/lib/keri/client';
 import { getMembershipSchemaSaid } from 'src/lib/clientConfig';
 import { hasMembershipCredential } from 'src/lib/membership';
+import { useSpaceFallback } from 'src/composables/useSpaceFallback';
 import { setBackendIdentity, getSyncStatus, getProfiles } from 'src/lib/api/client';
 import { secureStorage } from 'src/lib/secureStorage';
 import { version as appVersion } from '../../../package.json';
@@ -498,6 +499,49 @@ async function runRecoveryChecks() {
   // so retry with backoff.
   const communityCheck = findCheck('community');
   communityCheck.status = 'checking';
+
+  // First-steward space-creation fallback (#534, #887). On a gateway whose
+  // descriptor carries a content layer but names no space IDs, the community's
+  // spaces have not been created yet. Run the SAME fallback the boot path uses
+  // (the shared useSpaceFallback composable) here, BEFORE the community-space
+  // check: a wallet that holds a steward credential creates and records the
+  // three spaces so an in-app recover → dashboard succeeds in one run instead
+  // of only after an app restart. The fallback looks at the steward credential
+  // itself, so the credential is now consulted before the space verdict on this
+  // path (it used to be the last check). A wallet that is NOT a steward, against
+  // a community whose spaces don't exist yet, is told to wait for a steward —
+  // not shown a backend fault (#887 AC4).
+  try {
+    const fallback = await useSpaceFallback().run();
+    if (fallback.action === 'none' && fallback.reason === 'not-steward') {
+      // Content layer present, no spaces recorded, and this wallet holds no
+      // steward credential: only a steward can create the spaces.
+      communityCheck.status = 'failed';
+      communityCheck.error =
+        "This community's spaces haven't been set up yet. Please wait for a steward to create them, then tap Retry.";
+      return;
+    }
+    if (fallback.action === 'fallback') {
+      console.log('[WelcomeOverlay] Space-creation fallback:', fallback.result.outcome);
+      const { outcome } = fallback.result;
+      if (outcome !== 'created' && outcome !== 'joined') {
+        // We are the steward but creating/recording the spaces didn't complete
+        // (door unreachable or refused). Name the real cause, not a backend fault.
+        communityCheck.status = 'failed';
+        communityCheck.error =
+          "This community's spaces haven't been set up yet. Creating them didn't finish — check your connection, then tap Retry.";
+        return;
+      }
+      // created / joined: the spaces are now recorded; fall through to the
+      // access check below, which should pass.
+    }
+  } catch (err) {
+    // Best-effort, exactly as on the boot path — a fallback failure must never
+    // break the recovery checks. Fall through to the community-space check,
+    // which renders its own verdict.
+    console.warn('[WelcomeOverlay] Space-creation fallback deferred:', err);
+  }
+
   try {
     let hasAccess = false;
     for (let attempt = 0; attempt < 6; attempt++) {
