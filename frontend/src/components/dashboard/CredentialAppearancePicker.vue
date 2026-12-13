@@ -272,7 +272,7 @@ function iconFor(key: string): unknown {
 }
 .preview-caption {
   font-size: 0.75rem;
-  color: var(--matou-muted, #6b7280);
+  color: var(--matou-muted-foreground, #6b7280);
 }
 .mark-modes {
   display: flex;
@@ -321,7 +321,7 @@ function iconFor(key: string): unknown {
   font-weight: 500;
   margin-bottom: 0.35rem;
 }
-.field-hint { font-size: 0.72rem; color: var(--matou-muted, #6b7280); margin-top: 0.25rem; }
+.field-hint { font-size: 0.72rem; color: var(--matou-muted-foreground, #6b7280); margin-top: 0.25rem; }
 .field-error { font-size: 0.72rem; color: #b91c1c; margin-top: 0.25rem; }
 .text-input {
   width: 100%;
@@ -344,6 +344,6 @@ function iconFor(key: string): unknown {
   align-items: center;
   justify-content: center;
   background: var(--matou-secondary, #f1f5f9);
-  color: var(--matou-muted, #6b7280);
+  color: var(--matou-muted-foreground, #6b7280);
 }
 </style>

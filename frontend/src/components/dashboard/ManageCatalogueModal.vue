@@ -59,25 +59,15 @@
             </span>
             <span class="card-actions">
               <q-btn
-                flat
+                outline
                 dense
                 no-caps
                 color="primary"
                 label="Edit"
+                class="px-3"
                 :disable="busy"
                 :data-test="'edit-' + entry.slug"
                 @click="openEdit(entry)"
-              />
-              <q-btn
-                v-if="!entry.builtin"
-                flat
-                dense
-                no-caps
-                color="negative"
-                label="Retire / Delete"
-                :disable="busy"
-                :data-test="'remove-' + entry.slug"
-                @click="openDelete(entry)"
               />
             </span>
           </li>
@@ -101,6 +91,7 @@
     @close="closeEditor"
     @create="onCreate"
     @save="onSave"
+    @delete="onEditorDelete"
   />
 
   <!-- Retire / delete choice (ADR 0311 d.6: revoke-from-all or retire) -->
@@ -237,6 +228,17 @@ function closeEditor() {
   editingEntry.value = null;
 }
 
+// Retire / delete now lives in the Edit dialog's danger area (#888). The dialog
+// emits `delete` for a credential that allows it (never a built-in); close the
+// editor and open the existing retire-or-delete choice for that entry.
+function onEditorDelete() {
+  const entry = editingEntry.value;
+  if (!entry || busy.value) return;
+  showEditor.value = false;
+  editingEntry.value = null;
+  void openDelete(entry);
+}
+
 async function onCreate(draft: CatalogueDraft) {
   editorError.value = null;
   try {
@@ -353,9 +355,9 @@ watch(
 <style scoped>
 .modal-header { background: var(--matou-primary, #1d4ed8); color: #fff; }
 .modal-header.danger { background: #b91c1c; }
-.intro { font-size: 0.82rem; color: var(--matou-muted, #6b7280); margin-bottom: 0.85rem; }
-.muted-row { display: flex; align-items: center; gap: 0.5rem; font-size: 0.85rem; color: var(--matou-muted, #6b7280); padding: 0.75rem 0; }
-.catalogue-list { display: flex; flex-direction: column; gap: 0.6rem; }
+.intro { font-size: 0.82rem; color: var(--matou-muted-foreground, #6b7280); margin-bottom: 0.85rem; }
+.muted-row { display: flex; align-items: center; gap: 0.5rem; font-size: 0.85rem; color: var(--matou-muted-foreground, #6b7280); padding: 0.75rem 0; }
+.catalogue-list { display: flex; flex-direction: column; gap: 0.6rem; list-style: none; margin: 0; padding: 0; }
 .catalogue-card {
   display: flex;
   align-items: flex-start;
@@ -376,11 +378,11 @@ watch(
   padding: 0.1rem 0.4rem;
   border-radius: 0.3rem;
   background: var(--matou-secondary, #f1f5f9);
-  color: var(--matou-muted, #6b7280);
+  color: var(--matou-muted-foreground, #6b7280);
 }
 .card-tag.retired-tag { background: #fde68a; color: #92400e; }
-.card-slug { font-size: 0.72rem; font-family: monospace; color: var(--matou-muted, #94a3b8); }
-.card-desc { font-size: 0.8rem; color: var(--matou-muted, #6b7280); }
+.card-slug { font-size: 0.72rem; font-family: monospace; color: var(--matou-muted-foreground, #94a3b8); }
+.card-desc { font-size: 0.8rem; color: var(--matou-muted-foreground, #6b7280); }
 .card-actions { display: flex; flex-direction: column; gap: 0.1rem; flex-shrink: 0; }
 .error-box {
   display: flex;
@@ -407,6 +409,6 @@ watch(
   cursor: pointer;
 }
 .choice.selected { border-color: var(--matou-primary, #1d4ed8); }
-.progress-line { font-size: 0.8rem; color: var(--matou-muted, #6b7280); }
+.progress-line { font-size: 0.8rem; color: var(--matou-muted-foreground, #6b7280); }
 .dialog-actions { padding: 0.65rem 1rem; }
 </style>
