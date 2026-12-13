@@ -100,27 +100,29 @@ async function importComponent() {
   return (await import('src/components/onboarding/WelcomeOverlayScreen.vue')).default;
 }
 
-const realDelay = (ms: number) => new Promise(r => setTimeout(r, ms));
-
-// Wait (real timers) until the recovery checks settle. The happy path only
-// sleeps 300ms (the community / credential retry loops sleep only on a
-// RE-attempt, which the mocks avoid, since access/credential succeed on the
-// first try), and a dynamic import of the fallback composable resolves on real
-// microtasks here. A short bounded poll covers both.
-async function settle(wrapper: { vm: { allChecksPassed: boolean }; text: () => string }) {
-  for (let i = 0; i < 60; i++) {
-    await realDelay(25);
-    if (wrapper.vm.allChecksPassed) return;
-    if (/haven't been set up yet|Failed to|No community space found/.test(wrapper.text())) return;
+// Walk the fake clock past the identity sleep(300) and the community /
+// credential retry loops (up to 6 attempts × 2000ms each on a failing access
+// check). The composable is a static import, so there is no cold dynamic import
+// to stall under fake timers. advanceTimersByTimeAsync flushes the microtask
+// queue between ticks, so the mocked awaits (backend set, fallback run, space
+// fetch) all resolve.
+async function settle() {
+  for (let i = 0; i < 20; i++) {
+    await vi.advanceTimersByTimeAsync(2000);
   }
 }
 
 describe('WelcomeOverlayScreen first-steward fallback on recover (#887)', () => {
   beforeEach(() => {
     vi.resetModules();
+    vi.useFakeTimers();
     communityAccess = false;
     fallbackRun.mockReset();
     verifyCommunityAccess.mockClear();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
   });
 
   it('steward: the fallback creates the spaces and recover reaches the dashboard in one run', async () => {
@@ -136,7 +138,7 @@ describe('WelcomeOverlayScreen first-steward fallback on recover (#887)', () => 
 
     const Component = await importComponent();
     const wrapper = mount(Component);
-    await settle(wrapper);
+    await settle();
 
     expect(fallbackRun).toHaveBeenCalledTimes(1);
     expect(wrapper.vm.allChecksPassed).toBe(true);
@@ -144,31 +146,74 @@ describe('WelcomeOverlayScreen first-steward fallback on recover (#887)', () => 
     expect(wrapper.text()).not.toContain('backend may need reconfiguration');
   });
 
-  it('non-steward: before the spaces exist, is told to wait for a steward (not a backend fault)', async () => {
+  it('non-steward whose community space is UNREACHABLE: told to wait for a steward (not a backend fault)', async () => {
     fallbackRun.mockResolvedValue({ action: 'none', reason: 'not-steward' });
     communityAccess = false;
 
     const Component = await importComponent();
     const wrapper = mount(Component);
-    await settle(wrapper);
+    await settle();
 
     expect(wrapper.vm.allChecksPassed).toBe(false);
     expect(wrapper.text()).toContain('wait for a steward');
     expect(wrapper.text()).not.toContain('backend may need reconfiguration');
-    // We stopped at the community check: the community-access verdict was never
-    // consulted (nobody can create the spaces but a steward).
-    expect(verifyCommunityAccess).not.toHaveBeenCalled();
+    // The access check still RAN — the fallback never pre-empts it.
+    expect(verifyCommunityAccess).toHaveBeenCalled();
   });
 
-  it('already-recorded descriptor: no fallback creation, the normal access check runs', async () => {
+  it('REGRESSION: a non-steward wallet whose space IS reachable still reaches the dashboard', async () => {
+    // A descriptor can carry a non-empty `anysync` block with no recorded space
+    // IDs (the coa-shared / dev config-server document, blank community.aid, so
+    // no wallet is a steward) yet still have a reachable community space. The
+    // fallback reports `not-steward`, but the access check passes, so the wallet
+    // must land on the dashboard — NOT dead-end on "wait for a steward".
+    fallbackRun.mockResolvedValue({ action: 'none', reason: 'not-steward' });
+    communityAccess = true;
+
+    const Component = await importComponent();
+    const wrapper = mount(Component);
+    await settle();
+
+    expect(wrapper.vm.allChecksPassed).toBe(true);
+    expect(verifyCommunityAccess).toHaveBeenCalled();
+    expect(wrapper.text()).not.toContain('wait for a steward');
+  });
+
+  it('steward whose fallback did not finish AND space unreachable: names the real cause, not a backend fault', async () => {
+    fallbackRun.mockResolvedValue({ action: 'fallback', result: { outcome: 'unreachable' } });
+    communityAccess = false;
+
+    const Component = await importComponent();
+    const wrapper = mount(Component);
+    await settle();
+
+    expect(wrapper.vm.allChecksPassed).toBe(false);
+    expect(wrapper.text()).toContain("haven't been set up yet");
+    expect(wrapper.text()).not.toContain('backend may need reconfiguration');
+  });
+
+  it('already-recorded descriptor: the fallback is a no-op and the normal access check runs', async () => {
     fallbackRun.mockResolvedValue({ action: 'none', reason: 'already-recorded' });
     communityAccess = true;
 
     const Component = await importComponent();
     const wrapper = mount(Component);
-    await settle(wrapper);
+    await settle();
 
     expect(wrapper.vm.allChecksPassed).toBe(true);
     expect(verifyCommunityAccess).toHaveBeenCalled();
+  });
+
+  it('no content layer AND space unreachable: keeps the original backend-reconfiguration wording', async () => {
+    fallbackRun.mockResolvedValue({ action: 'none', reason: 'no-content-layer' });
+    communityAccess = false;
+
+    const Component = await importComponent();
+    const wrapper = mount(Component);
+    await settle();
+
+    expect(wrapper.vm.allChecksPassed).toBe(false);
+    expect(wrapper.text()).toContain('backend may need reconfiguration');
+    expect(wrapper.text()).not.toContain('wait for a steward');
   });
 });
