@@ -69,6 +69,13 @@ export interface DescriptorSchema {
  * (`src/lib/credentialAppearance.ts`); the catalogue carries no per-holder name
  * (that is the entry's `displayName`). Every field is optional — a built-in with
  * no look drawn yet renders the seal.
+ *
+ * The idss gateway names the mark explicitly in a `look.mark`
+ * (`logo` | `icon` | `image`); {@link parseCredentialLook} honours it (a `logo`
+ * mark renders the community seal even if stale icon/image fields ride along)
+ * and otherwise falls back to the presence heuristic. `mark` is not kept on this
+ * shape — the renderer and the appearance picker already read the mark from the
+ * presence of `icon`/`image` (issue #889).
  */
 export interface CredentialLook {
   /** kebab-case Lucide key. */
@@ -82,14 +89,29 @@ export interface CredentialLook {
 /**
  * One credential the community defines, read from the descriptor's `credentials`
  * block (ADR 0311 d.6). It mirrors the control-plane definitions record (idss
- * DDR 0217 r.10): a stable `slug`, the community's chosen `displayName`, a
+ * DDR 0217 r.10): a stable `slug`, the community's chosen name, a
  * `description`, optional free-text `criteria`, the `look`, and the two flags
  * that tell the built-ins apart and hide retired entries from new issuance.
+ *
+ * Field-name contract (issue #889, ruling (a) under ADR 0174): the gateway
+ * publishes the chosen name on the wire as **`name`** (idss
+ * `internal/orgconfig/doc.go` — `Credential.Name "name"`), NOT `displayName`.
+ * {@link parseCatalogueEntry} reads `name` and keeps `displayName` as a
+ * backward-compatible fallback; inside the app the name lives on `displayName`.
+ * A contract test (`tests/scripts/issue-889-catalogue-contract.test.ts`) pins
+ * these field names against the real gateway block so the two repos cannot
+ * drift apart silently.
+ *
+ * Role-word contract (issue #889, ruling (b)): the credential catalogue names
+ * shown in the Credentials list and the Edit dialog are the community's chosen
+ * names and must display what the gateway published. The app's own *role
+ * labels* — the sidebar role and "Founding Member" — are the app's fixed words,
+ * NOT catalogue names, and do not change when a community renames `membership`.
  */
 export interface CatalogueEntry {
   /** Stable identity, fixed at first issue; `membership`/`administrator` for the built-ins. */
   slug: string;
-  /** The community's chosen name, shown on cards and baked at issuance. */
+  /** The community's chosen name (gateway wire field `name`), shown on cards and baked at issuance. */
   displayName: string;
   description: string;
   /** Optional free text. */
@@ -299,37 +321,75 @@ export function parseDescriptor(raw: unknown): CommunityDescriptor {
   return descriptor;
 }
 
-/** Parse one `credentials` entry defensively (unknown fields ignored). */
+/**
+ * Parse one `credentials` entry defensively (unknown fields ignored).
+ *
+ * The name is read from the gateway wire field `name` (idss), falling back to
+ * `displayName` for any producer that still sends the old field (issue #889
+ * ruling (a)). `builtin` is true when the gateway marks it so OR when the slug
+ * is one of the two built-ins (`membership`/`administrator`) — until every
+ * gateway publishes `builtin: true`, the known slugs keep the built-ins
+ * Edit-only (no Retire/Delete) rather than treating them as ordinary
+ * credentials (issue #889 criterion 2).
+ */
 function parseCatalogueEntry(raw: Record<string, unknown>): CatalogueEntry {
+  const slug = String(raw.slug ?? '');
+  const name = typeof raw.name === 'string' ? raw.name : undefined;
   return {
-    slug: String(raw.slug ?? ''),
-    displayName: String(raw.displayName ?? ''),
+    slug,
+    displayName: String(name ?? raw.displayName ?? ''),
     description: String(raw.description ?? ''),
     ...(typeof raw.criteria === 'string' ? { criteria: raw.criteria } : {}),
     look: parseCredentialLook(raw.look),
-    builtin: raw.builtin === true,
+    builtin: raw.builtin === true || slug === MEMBERSHIP_SLUG || slug === ADMINISTRATOR_SLUG,
     retired: raw.retired === true,
   };
 }
 
-/** Parse a catalogue entry's `look` block (same rules as an issued credential's
- *  `a.display`: a half-specified image or a bad colour is dropped, not trusted). */
+/**
+ * Parse a catalogue entry's `look` block (same rules as an issued credential's
+ * `a.display`: a half-specified image or a bad colour is dropped, not trusted).
+ *
+ * The idss gateway names the mark explicitly in `look.mark`
+ * (`logo` | `icon` | `image`, issue #889). When present it is honoured: a
+ * `logo` mark renders the community seal (an empty mark) even if stale
+ * icon/image fields ride along, and `icon`/`image` select just that mark. When
+ * no `mark` is named (a Coa-only look), both `icon` and `image` are read as
+ * before and the renderer's presence heuristic decides.
+ */
 function parseCredentialLook(raw: unknown): CredentialLook {
   if (!isRecord(raw)) return {};
   const look: CredentialLook = {};
-  if (typeof raw.icon === 'string' && raw.icon.trim() !== '') look.icon = raw.icon.trim();
   if (typeof raw.background === 'string' && /^#[0-9a-fA-F]{6}$/.test(raw.background)) {
     look.background = raw.background;
   }
-  const img = raw.image;
-  if (
-    isRecord(img) &&
-    typeof img.url === 'string' &&
-    img.url !== '' &&
-    typeof img.digest === 'string' &&
-    img.digest !== ''
-  ) {
-    look.image = { url: img.url, digest: img.digest };
+  const readIcon = () => {
+    if (typeof raw.icon === 'string' && raw.icon.trim() !== '') look.icon = raw.icon.trim();
+  };
+  const readImage = () => {
+    const img = raw.image;
+    if (
+      isRecord(img) &&
+      typeof img.url === 'string' &&
+      img.url !== '' &&
+      typeof img.digest === 'string' &&
+      img.digest !== ''
+    ) {
+      look.image = { url: img.url, digest: img.digest };
+    }
+  };
+  const mark = typeof raw.mark === 'string' ? raw.mark : undefined;
+  if (mark === 'logo') {
+    // Community seal — ignore any icon/image, keep only the background swatch.
+  } else if (mark === 'icon') {
+    readIcon();
+  } else if (mark === 'image') {
+    readImage();
+  } else {
+    // No explicit mark: keep the legacy behaviour (read both; the renderer
+    // prefers an image over an icon).
+    readIcon();
+    readImage();
   }
   return look;
 }
