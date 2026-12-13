@@ -50,8 +50,8 @@
             </span>
             <span class="card-text">
               <span class="card-name-row">
-                <span class="card-name">{{ entry.displayName }}</span>
-                <span class="card-tag">{{ entry.builtin ? 'Built-in' : 'Credential' }}</span>
+                <span class="card-name">{{ catalogueDisplayName(entry) }}</span>
+                <span class="card-tag">{{ isBuiltinCredential(entry) ? 'Built-in' : 'Credential' }}</span>
                 <span v-if="entry.retired" class="card-tag retired-tag" data-test="retired-tag">Retired</span>
               </span>
               <span class="card-slug">{{ entry.slug }}</span>
@@ -59,25 +59,15 @@
             </span>
             <span class="card-actions">
               <q-btn
-                flat
+                outline
                 dense
                 no-caps
                 color="primary"
                 label="Edit"
+                class="px-3"
                 :disable="busy"
                 :data-test="'edit-' + entry.slug"
                 @click="openEdit(entry)"
-              />
-              <q-btn
-                v-if="!entry.builtin"
-                flat
-                dense
-                no-caps
-                color="negative"
-                label="Retire / Delete"
-                :disable="busy"
-                :data-test="'remove-' + entry.slug"
-                @click="openDelete(entry)"
               />
             </span>
           </li>
@@ -101,6 +91,7 @@
     @close="closeEditor"
     @create="onCreate"
     @save="onSave"
+    @delete="onEditorDelete"
   />
 
   <!-- Retire / delete choice (ADR 0311 d.6: revoke-from-all or retire) -->
@@ -109,7 +100,7 @@
       <q-card-section class="modal-header danger">
         <div class="flex items-center gap-3">
           <AlertTriangle class="w-5 h-5" />
-          <h3 class="text-lg font-semibold">Retire or delete “{{ deletingEntry.displayName }}”</h3>
+          <h3 class="text-lg font-semibold">Retire or delete “{{ catalogueDisplayName(deletingEntry) }}”</h3>
         </div>
       </q-card-section>
       <q-separator />
@@ -184,6 +175,7 @@ import CreateCredentialDialog from './CreateCredentialDialog.vue';
 import { useCatalogueManagement } from 'src/composables/useCatalogueManagement';
 import { useCatalogueStore } from 'src/stores/catalogue';
 import type { CatalogueEntry, CredentialLook } from 'src/lib/descriptor';
+import { catalogueDisplayName, isBuiltinCredential } from 'src/lib/catalogueDisplay';
 import type { CatalogueDraft, CatalogueUpdate } from 'src/lib/keri/steward/catalogueManage';
 
 const props = defineProps<{ show: boolean }>();
@@ -237,6 +229,17 @@ function closeEditor() {
   editingEntry.value = null;
 }
 
+// Retire / delete now lives in the Edit dialog's danger area (#888). The dialog
+// emits `delete` for a credential that allows it (never a built-in); close the
+// editor and open the existing retire-or-delete choice for that entry.
+function onEditorDelete() {
+  const entry = editingEntry.value;
+  if (!entry || busy.value) return;
+  showEditor.value = false;
+  editingEntry.value = null;
+  void openDelete(entry);
+}
+
 async function onCreate(draft: CatalogueDraft) {
   editorError.value = null;
   try {
@@ -258,7 +261,10 @@ async function onSave(slug: string, draft: CatalogueDraft) {
   // (ADR 0311 d.4: reaches later issuances only), and an unchanged field is
   // never sent so it cannot clobber the record.
   const update: CatalogueUpdate = {};
-  if (draft.displayName.trim() !== entry.displayName) update.displayName = draft.displayName;
+  // Compare against the RESOLVED name (#888): the dialog pre-fills with
+  // catalogueDisplayName(entry), so a steward who leaves a built-in's fallback
+  // name untouched sends no phantom rename.
+  if (draft.displayName.trim() !== catalogueDisplayName(entry)) update.displayName = draft.displayName;
   if (draft.description.trim() !== (entry.description ?? '')) update.description = draft.description;
   if ((draft.criteria ?? '').trim() !== (entry.criteria ?? '')) update.criteria = draft.criteria;
   if (!looksEqual(draft.look, entry.look)) update.look = draft.look;
@@ -329,7 +335,10 @@ async function confirmDelete() {
   if (result.outcome === 'deleted') {
     Notify.create({
       type: 'positive',
-      message: mode.value === 'revoke' ? `Revoked and deleted “${entry.displayName}”.` : `Retired “${entry.displayName}”.`,
+      message:
+        mode.value === 'revoke'
+          ? `Revoked and deleted “${catalogueDisplayName(entry)}”.`
+          : `Retired “${catalogueDisplayName(entry)}”.`,
     });
     await catalogue.refresh();
     deletingEntry.value = null;
@@ -353,9 +362,9 @@ watch(
 <style scoped>
 .modal-header { background: var(--matou-primary, #1d4ed8); color: #fff; }
 .modal-header.danger { background: #b91c1c; }
-.intro { font-size: 0.82rem; color: var(--matou-muted, #6b7280); margin-bottom: 0.85rem; }
-.muted-row { display: flex; align-items: center; gap: 0.5rem; font-size: 0.85rem; color: var(--matou-muted, #6b7280); padding: 0.75rem 0; }
-.catalogue-list { display: flex; flex-direction: column; gap: 0.6rem; }
+.intro { font-size: 0.82rem; color: var(--matou-muted-foreground, #6b7280); margin-bottom: 0.85rem; }
+.muted-row { display: flex; align-items: center; gap: 0.5rem; font-size: 0.85rem; color: var(--matou-muted-foreground, #6b7280); padding: 0.75rem 0; }
+.catalogue-list { display: flex; flex-direction: column; gap: 0.6rem; list-style: none; margin: 0; padding: 0; }
 .catalogue-card {
   display: flex;
   align-items: flex-start;
@@ -376,11 +385,14 @@ watch(
   padding: 0.1rem 0.4rem;
   border-radius: 0.3rem;
   background: var(--matou-secondary, #f1f5f9);
-  color: var(--matou-muted, #6b7280);
+  /* Text on the brand-tinted secondary surface uses secondary-foreground (the
+     token paired with it), which clears AA on a warm brand where
+     muted-foreground on secondary would not (#888). */
+  color: var(--matou-secondary-foreground, #334155);
 }
 .card-tag.retired-tag { background: #fde68a; color: #92400e; }
-.card-slug { font-size: 0.72rem; font-family: monospace; color: var(--matou-muted, #94a3b8); }
-.card-desc { font-size: 0.8rem; color: var(--matou-muted, #6b7280); }
+.card-slug { font-size: 0.72rem; font-family: monospace; color: var(--matou-muted-foreground, #94a3b8); }
+.card-desc { font-size: 0.8rem; color: var(--matou-muted-foreground, #6b7280); }
 .card-actions { display: flex; flex-direction: column; gap: 0.1rem; flex-shrink: 0; }
 .error-box {
   display: flex;
@@ -407,6 +419,6 @@ watch(
   cursor: pointer;
 }
 .choice.selected { border-color: var(--matou-primary, #1d4ed8); }
-.progress-line { font-size: 0.8rem; color: var(--matou-muted, #6b7280); }
+.progress-line { font-size: 0.8rem; color: var(--matou-muted-foreground, #6b7280); }
 .dialog-actions { padding: 0.65rem 1rem; }
 </style>
