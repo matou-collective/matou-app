@@ -146,6 +146,7 @@ import { BadgeCheck, XCircle } from 'lucide-vue-next';
 import CredentialAppearancePicker from './CredentialAppearancePicker.vue';
 import { deriveSlug, validateDraft, type CatalogueDraft } from 'src/lib/keri/steward/catalogueManage';
 import type { CatalogueEntry, CredentialLook } from 'src/lib/descriptor';
+import { catalogueDisplayName, isBuiltinCredential } from 'src/lib/catalogueDisplay';
 
 const props = defineProps<{
   show: boolean;
@@ -170,8 +171,10 @@ const isEdit = computed(() => !!props.entry);
 const busy = computed(() => props.busy === true);
 // The danger area shows only when editing a credential that may be retired /
 // deleted — never on create, and never for a built-in (#888; built-ins carry
-// the two app roles and show Edit only — see ManageCatalogueModal).
-const canDelete = computed(() => !!props.entry && props.entry.builtin !== true);
+// the two app roles and show Edit only — see ManageCatalogueModal). Detection
+// is by slug as well as the flag, so a built-in whose descriptor does not set
+// `builtin` (pre-#889) still shows no danger area.
+const canDelete = computed(() => !!props.entry && !isBuiltinCredential(props.entry));
 
 const displayName = ref('');
 const description = ref('');
@@ -191,7 +194,9 @@ watch(
     if (!open) return;
     localError.value = null;
     if (props.entry) {
-      displayName.value = props.entry.displayName;
+      // Open with the resolved name so Edit is never blank — the entry's own
+      // name, or the built-in / slug fallback (#888).
+      displayName.value = catalogueDisplayName(props.entry);
       description.value = props.entry.description ?? '';
       criteria.value = props.entry.criteria ?? '';
       look.value = { ...props.entry.look };
@@ -251,13 +256,18 @@ function submit() {
 .slug-label { text-transform: uppercase; letter-spacing: 0.04em; }
 .slug-preview code {
   background: var(--matou-secondary, #f1f5f9);
+  /* On the brand-tinted secondary chip, pair with secondary-foreground for AA
+     contrast on a warm brand (#888). */
+  color: var(--matou-secondary-foreground, #334155);
   padding: 0.1rem 0.4rem;
   border-radius: 0.3rem;
 }
 .slug-fixed { font-style: italic; }
 .no-powers {
   font-size: 0.8rem;
-  color: var(--matou-muted-foreground, #6b7280);
+  /* Text on the brand-tinted secondary surface uses secondary-foreground for
+     AA contrast on a warm brand (#888). */
+  color: var(--matou-secondary-foreground, #334155);
   background: var(--matou-secondary, #f1f5f9);
   border-radius: 0.5rem;
   padding: 0.5rem 0.65rem;

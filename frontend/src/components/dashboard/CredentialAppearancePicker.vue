@@ -344,6 +344,6 @@ function iconFor(key: string): unknown {
   align-items: center;
   justify-content: center;
   background: var(--matou-secondary, #f1f5f9);
-  color: var(--matou-muted-foreground, #6b7280);
+  color: var(--matou-secondary-foreground, #334155);
 }
 </style>
