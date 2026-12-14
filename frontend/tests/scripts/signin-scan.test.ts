@@ -3,7 +3,15 @@
  * pasted `matou://signin` link becomes the approve-card route location; other
  * text is reported as "not a code" beside the pairing link.
  */
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+
+// The door check (#893) has its own unit test against the real store; here we
+// drive routing, so mock it to a controllable verdict (default: this app's).
+const isDoorForThisApp = vi.fn(async (_door: string) => true);
+vi.mock('src/lib/signin/foreignDoor', () => ({
+  isDoorForThisApp: (door: string) => isDoorForThisApp(door),
+}));
+
 import { signinLinkToLocation, routeSigninText } from 'src/composables/useSigninScan';
 import type { Router } from 'vue-router';
 import { parseSigninLink, signinAskFromQuery } from 'src/lib/signin/link';
@@ -68,6 +76,11 @@ describe('signinLinkToLocation — a control-panel code', () => {
 });
 
 describe('routeSigninText', () => {
+  beforeEach(() => {
+    isDoorForThisApp.mockClear();
+    isDoorForThisApp.mockResolvedValue(true);
+  });
+
   it('pushes the approve-card route for a valid link', async () => {
     const push = vi.fn(async () => undefined);
     const router = { push } as unknown as Router;
@@ -77,6 +90,18 @@ describe('routeSigninText', () => {
       name: 'signin-approve',
       query: { door: 'https://d.nz', present: 'https://d.nz/p', c: 'n1' },
     });
+  });
+
+  it('routes a link for another community to the refusal page, naming it (#893)', async () => {
+    isDoorForThisApp.mockResolvedValue(false);
+    const push = vi.fn(async () => undefined);
+    const router = { push } as unknown as Router;
+    const outcome = await routeSigninText(
+      router,
+      'matou://signin?door=https://id.other.nz/login&present=https://id.other.nz/p&c=n1&name=Other%20Community',
+    );
+    expect(outcome).toEqual({ status: 'foreign-door', community: 'Other Community' });
+    expect(push).toHaveBeenCalledWith({ name: 'signin-foreign', query: { name: 'Other Community' } });
   });
 
   it('reports not-a-code and does not navigate for junk', async () => {

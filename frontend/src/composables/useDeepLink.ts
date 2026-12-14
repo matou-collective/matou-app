@@ -27,7 +27,9 @@
 
 import type { Router, RouteLocationRaw } from 'vue-router';
 import { classifyDeepLink, normalizeDeepLink } from 'src/lib/deepLink';
-import { signinLinkToLocation } from 'src/composables/useSigninScan';
+import { signinLinkToLocation, foreignSigninLocation } from 'src/composables/useSigninScan';
+import { parseSigninLink } from 'src/lib/signin/link';
+import { isDoorForThisApp } from 'src/lib/signin/foreignDoor';
 import { getAppPlugin } from 'src/lib/capacitor';
 import { useOnboardingStore } from 'src/stores/onboarding';
 
@@ -73,6 +75,16 @@ export async function handleDeepLink(raw: string): Promise<void> {
   console.log(`[DeepLink] ${kind}: ${(raw ?? '').split('?')[0]}`);
 
   if (kind === 'signin') {
+    const ask = parseSigninLink(url);
+    if (!ask) return; // malformed — stay home, as before
+    // Every branded kit claims the one `matou://` scheme, so the OS may have
+    // opened THIS app for a link that is another community's sign-in (#893,
+    // idss #2647). If the link's door is not this app's community, do not show
+    // this app's own approve card — say which community the link is for.
+    if (!(await isDoorForThisApp(ask.door))) {
+      if (router) await router.push(foreignSigninLocation(ask.community));
+      return;
+    }
     const location = signinLinkToLocation(url);
     if (location && router) await router.push(location);
     return;

@@ -9,6 +9,16 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { setActivePinia, createPinia } from 'pinia';
 import type { Router } from 'vue-router';
+
+// The door check (#893) is proven against the real knownDoors store in
+// signin-foreign-door.test.ts; here we only drive routing, so mock it to a
+// controllable verdict. Default: every door is this app's, so the existing
+// approve-card routing is unchanged.
+const isDoorForThisApp = vi.fn(async (_door: string) => true);
+vi.mock('src/lib/signin/foreignDoor', () => ({
+  isDoorForThisApp: (door: string) => isDoorForThisApp(door),
+}));
+
 import { classifyDeepLink } from 'src/lib/deepLink';
 import { isPairingLink } from 'src/lib/pairing/link';
 import {
@@ -97,6 +107,8 @@ describe('handleDeepLink', () => {
   beforeEach(() => {
     setActivePinia(createPinia());
     __resetDeepLinkForTest();
+    isDoorForThisApp.mockClear();
+    isDoorForThisApp.mockResolvedValue(true);
     push = vi.fn(async () => undefined);
     router = { push } as unknown as Router;
     setDeepLinkRouter(router);
@@ -116,6 +128,22 @@ describe('handleDeepLink', () => {
       },
     });
     expect(consumePendingPairLink()).toBeNull();
+  });
+
+  it('routes a link for another community to the refusal page, naming it — not the approve card (#893)', async () => {
+    // The OS opened this app (whichever claimed `matou://` last) for a link
+    // whose door is not this community's.
+    isDoorForThisApp.mockResolvedValue(false);
+    await handleDeepLink(SIGNIN);
+    expect(isDoorForThisApp).toHaveBeenCalledWith('https://id.example.nz/login');
+    expect(push).toHaveBeenCalledTimes(1);
+    expect(push).toHaveBeenCalledWith({ name: 'signin-foreign', query: { name: 'Home' } });
+  });
+
+  it('routes an unlock code for another community to the refusal page too (#893)', async () => {
+    isDoorForThisApp.mockResolvedValue(false);
+    await handleDeepLink(UNLOCK_HOP);
+    expect(push).toHaveBeenCalledWith({ name: 'signin-foreign', query: { name: 'Home' } });
   });
 
   it('pushes the approve card for the link as Windows delivers it (slash after the host)', async () => {
