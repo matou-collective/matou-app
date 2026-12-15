@@ -220,6 +220,12 @@ function installDesktopIntegration(): void {
 }
 
 let mainWindow: BrowserWindow | null = null;
+
+// Latch set once the auto-updater finishes downloading an update. The renderer
+// reads it on mount via the 'is-update-downloaded' handler, so the banner still
+// shows when the download completes before the window's app has mounted (the
+// one-shot 'update-downloaded' event would otherwise be sent to nobody). See #895.
+let updateDownloaded = false;
 let backendProcess: ChildProcess | null = null;
 let backendPort = 0;
 // Random per-launch token shared with the backend (via MATOU_API_TOKEN) and the
@@ -555,6 +561,10 @@ ipcMain.handle('install-update', () => {
   autoUpdater.quitAndInstall();
 });
 
+// The banner queries this on mount so a download that finished before the
+// renderer mounted still surfaces the banner (#895).
+ipcMain.handle('is-update-downloaded', () => updateDownloaded);
+
 // --- Notification IPC ---
 interface NotifyPayload {
   title: string;
@@ -611,6 +621,7 @@ function setupAutoUpdater(): void {
 
   autoUpdater.on('update-downloaded', () => {
     log.info('[Updater] Update downloaded, notifying renderer');
+    updateDownloaded = true;
     mainWindow?.webContents.send('update-downloaded');
   });
 

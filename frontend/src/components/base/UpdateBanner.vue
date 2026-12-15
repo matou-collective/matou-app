@@ -14,6 +14,7 @@ import { isElectron } from 'src/lib/platform';
 
 interface UpdateAPI {
   onUpdateDownloaded: (callback: () => void) => void;
+  isUpdateDownloaded: () => Promise<boolean>;
   installUpdate: () => Promise<void>;
 }
 
@@ -35,8 +36,16 @@ function dismiss() {
 }
 
 onMounted(() => {
-  getAPI()?.onUpdateDownloaded(() => {
+  const api = getAPI();
+  if (!api) return;
+  // Listen for a download that completes while the window is open...
+  api.onUpdateDownloaded(() => {
     visible.value = true;
+  });
+  // ...and ask the main process whether one already finished before we mounted,
+  // so a download that beat the renderer still shows the banner (#895).
+  void api.isUpdateDownloaded().then((downloaded) => {
+    if (downloaded) visible.value = true;
   });
 });
 </script>
