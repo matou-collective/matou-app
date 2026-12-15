@@ -7,6 +7,8 @@
 // mounted sent the signal to nobody and the banner never appeared.
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { mount, flushPromises } from '@vue/test-utils';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 const { default: UpdateBanner } = await import('../../src/components/base/UpdateBanner.vue');
 
@@ -83,5 +85,41 @@ describe('UpdateBanner (Electron)', () => {
     const w = mount(UpdateBanner);
     await flushPromises();
     expect(w.find('.update-banner').exists()).toBe(false);
+  });
+
+  it('does not throw when an older preload bridge omits the query method', async () => {
+    // An older Electron shell exposes onUpdateDownloaded/installUpdate but not
+    // isUpdateDownloaded; the mount-time query must be guarded so it degrades to
+    // the listen-only path rather than crashing the mounted batch.
+    const { api, fire } = fakeAPI(true);
+    delete (api as Partial<FakeElectronAPI>).isUpdateDownloaded;
+    (window as unknown as { electronAPI: FakeElectronAPI }).electronAPI = api;
+    const w = mount(UpdateBanner);
+    await flushPromises();
+    expect(w.find('.update-banner').exists()).toBe(false);
+    fire();
+    await flushPromises();
+    expect(w.text()).toContain('A new version is available.');
+  });
+});
+
+// Source-level checks of the main-process latch + its query handler and the
+// preload bridge method. The component tests above exercise the renderer against
+// a hand-written fake; these pin the Electron side so dropping the latch or the
+// handler is caught here (#895).
+describe('the Electron main process latches and exposes the downloaded state', () => {
+  const read = (rel: string) => readFileSync(join(__dirname, '../..', rel), 'utf8');
+
+  it('electron-main latches update-downloaded and answers is-update-downloaded', () => {
+    const main = read('src-electron/electron-main.ts');
+    // The update-downloaded handler sets the latch...
+    expect(main).toMatch(/update-downloaded['"][^)]*\)\s*=>\s*\{[\s\S]*?updateDownloaded\s*=\s*true/);
+    // ...and a query handler returns it.
+    expect(main).toMatch(/ipcMain\.handle\(\s*['"]is-update-downloaded['"]\s*,\s*\(\)\s*=>\s*updateDownloaded\s*\)/);
+  });
+
+  it('the preload bridge exposes isUpdateDownloaded as an invoke of that channel', () => {
+    const preload = read('src-electron/electron-preload.ts');
+    expect(preload).toMatch(/isUpdateDownloaded:\s*\(\)\s*=>\s*ipcRenderer\.invoke\(\s*['"]is-update-downloaded['"]\s*\)/);
   });
 });
