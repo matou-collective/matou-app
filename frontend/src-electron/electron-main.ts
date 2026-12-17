@@ -17,7 +17,7 @@ import crypto from 'crypto';
 // (produced by `npm run kit:apply` from coa-kit/kit.json). See Matou/coa ADR 0004.
 import { KIT, KIT_BUILD } from 'src/generated/kit';
 import { kitUserDataPath } from './kit-paths';
-import { buildDesktopEntry, schemeHandlerMimeType } from './desktop-entry';
+import { buildDesktopEntry, schemeHandlerMimeType, quoteExecPath } from './desktop-entry';
 import { resolveIdentityKey } from './identity-key';
 import { toggleWindowMaximize, isWindowMaximized } from './window-controls';
 
@@ -162,6 +162,29 @@ function installDesktopIntegration(): void {
   const appImagePath = process.env.APPIMAGE;
   if (!appImagePath) return;
 
+  // Launch the app through a STABLE, version-free path rather than the versioned
+  // $APPIMAGE file name (#897 fault 1). An update swaps in a new versioned
+  // AppImage and deletes the old, so a launcher naming the old file is dead
+  // ("Program '…' not found in $PATH") until the app is hunted down by hand — and
+  // because nothing runs it, it never repairs itself. An app-maintained symlink
+  // keeps the launcher's Exec= path constant; refreshing it on every launch (like
+  // the icons below) retargets it to the current AppImage after an update renamed
+  // the file, so the dock entry comes back on the next successful launch.
+  const launchDir = path.join(app.getPath('home'), '.local', 'share', KIT_BUILD.executableName);
+  const launchPath = path.join(launchDir, `${KIT_BUILD.executableName}.AppImage`);
+  try {
+    fs.mkdirSync(launchDir, { recursive: true });
+    // Skip when $APPIMAGE already IS the stable path (we were launched through
+    // it, or an in-place update overwrote it) — the guard also stops us deleting
+    // the running file. Otherwise replace the stale symlink so it retracks.
+    if (path.resolve(appImagePath) !== path.resolve(launchPath)) {
+      fs.rmSync(launchPath, { force: true });
+      fs.symlinkSync(appImagePath, launchPath);
+    }
+  } catch (err) {
+    log.warn('[Electron] could not maintain the stable AppImage launch symlink:', err);
+  }
+
   // Install icons to ~/.local/share/icons/hicolor/
   const iconsBase = path.join(app.getPath('home'), '.local', 'share', 'icons', 'hicolor');
   const iconPath = path.join(iconsBase, '256x256', 'apps', `${KIT_BUILD.executableName}.png`);
@@ -177,14 +200,16 @@ function installDesktopIntegration(): void {
     fs.copyFileSync(srcIcon, path.join(destDir, `${KIT_BUILD.executableName}.png`));
   }
 
-  // Skip if already installed, pointing to the same AppImage, AND already
-  // carrying the scheme-handler MimeType line and the absolute icon path. The
-  // extra checks let an install made before the #623 / #651 fixes repair itself
-  // on next launch — the AppImage path is unchanged, so without them the early
-  // return would keep the broken entry.
+  // Skip if already installed with the exact current Exec= line, the
+  // scheme-handler MimeType line and the absolute icon path. Matching the exact
+  // Exec= line (not just the path) is what repairs an install made before this
+  // fix on next launch: an old quoted or versioned `Exec=` (#897 faults 1 & 2)
+  // differs from the stable, bare-when-safe line below, so the early return no
+  // longer keeps the broken entry. Same self-repair intent as #623 / #651.
+  const expectedExecLine = `Exec=${quoteExecPath(launchPath)} %U`;
   if (fs.existsSync(desktopFile)) {
     const existing = fs.readFileSync(desktopFile, 'utf-8');
-    if (existing.includes(appImagePath) && existing.includes(schemeMimeType) && existing.includes(`Icon=${iconPath}\n`)) return;
+    if (existing.includes(expectedExecLine) && existing.includes(schemeMimeType) && existing.includes(`Icon=${iconPath}\n`)) return;
   }
 
   // Write .desktop file. The MimeType=x-scheme-handler/<scheme>; line is what
@@ -195,7 +220,7 @@ function installDesktopIntegration(): void {
   const desktopContent = buildDesktopEntry({
     name: KIT.brand.name,
     executableName: KIT_BUILD.executableName,
-    appImagePath,
+    execPath: launchPath,
     scheme: DEEP_LINK_SCHEME,
     iconPath,
   });
