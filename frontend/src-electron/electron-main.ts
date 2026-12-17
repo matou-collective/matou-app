@@ -17,7 +17,7 @@ import crypto from 'crypto';
 // (produced by `npm run kit:apply` from coa-kit/kit.json). See Matou/coa ADR 0004.
 import { KIT, KIT_BUILD } from 'src/generated/kit';
 import { kitUserDataPath } from './kit-paths';
-import { buildDesktopEntry, schemeHandlerMimeType, quoteExecPath } from './desktop-entry';
+import { buildDesktopEntry, schemeHandlerMimeType, quoteExecPath, pointStableLaunchPath } from './desktop-entry';
 import { resolveIdentityKey } from './identity-key';
 import { toggleWindowMaximize, isWindowMaximized } from './window-controls';
 
@@ -147,6 +147,22 @@ autoUpdater.logger.transports.file.level = 'info';
 autoUpdater.autoDownload = true;
 
 /**
+ * Stable, version-free path the Linux launcher runs (#897). An app-maintained
+ * symlink here lets the `.desktop` `Exec=` name a path that does not change when
+ * an update renames the AppImage file. The basename is the kit executable name,
+ * so it is space-free; the home component may not be, hence `quoteExecPath`.
+ */
+function stableLaunchPath(): string {
+  return path.join(
+    app.getPath('home'),
+    '.local',
+    'share',
+    KIT_BUILD.executableName,
+    `${KIT_BUILD.executableName}.AppImage`,
+  );
+}
+
+/**
  * Install .desktop file and icons for Linux desktop integration.
  * AppImages don't install these automatically, so the DE can't find the
  * application icon without them. Runs once on first launch.
@@ -165,22 +181,15 @@ function installDesktopIntegration(): void {
   // Launch the app through a STABLE, version-free path rather than the versioned
   // $APPIMAGE file name (#897 fault 1). An update swaps in a new versioned
   // AppImage and deletes the old, so a launcher naming the old file is dead
-  // ("Program '…' not found in $PATH") until the app is hunted down by hand — and
-  // because nothing runs it, it never repairs itself. An app-maintained symlink
-  // keeps the launcher's Exec= path constant; refreshing it on every launch (like
-  // the icons below) retargets it to the current AppImage after an update renamed
-  // the file, so the dock entry comes back on the next successful launch.
-  const launchDir = path.join(app.getPath('home'), '.local', 'share', KIT_BUILD.executableName);
-  const launchPath = path.join(launchDir, `${KIT_BUILD.executableName}.AppImage`);
+  // ("Program '…' not found in $PATH"). An app-maintained symlink keeps the
+  // launcher's Exec= path constant; refreshed on every launch (like the icons
+  // below) it retracks the current AppImage, and the updater's
+  // `appimage-filename-updated` handler (setupAutoUpdater) repoints it during an
+  // update applied on quit — the case where the app never relaunches to do it.
+  const launchPath = stableLaunchPath();
   try {
-    fs.mkdirSync(launchDir, { recursive: true });
-    // Skip when $APPIMAGE already IS the stable path (we were launched through
-    // it, or an in-place update overwrote it) — the guard also stops us deleting
-    // the running file. Otherwise replace the stale symlink so it retracks.
-    if (path.resolve(appImagePath) !== path.resolve(launchPath)) {
-      fs.rmSync(launchPath, { force: true });
-      fs.symlinkSync(appImagePath, launchPath);
-    }
+    fs.mkdirSync(path.dirname(launchPath), { recursive: true });
+    pointStableLaunchPath(launchPath, appImagePath);
   } catch (err) {
     log.warn('[Electron] could not maintain the stable AppImage launch symlink:', err);
   }
@@ -648,6 +657,24 @@ function setupAutoUpdater(): void {
     log.info('[Updater] Update downloaded, notifying renderer');
     updateDownloaded = true;
     mainWindow?.webContents.send('update-downloaded');
+  });
+
+  // The AppImage updater renames the file to a new versioned name and deletes
+  // the old one during install (AppImageUpdater.doInstall), emitting this in our
+  // still-running process. Repoint the stable launch symlink to the new file NOW
+  // so the dock entry keeps working even when the update is applied on quit and
+  // the app never relaunches (APPIMAGE_EXIT_AFTER_INSTALL) to repair it itself —
+  // the exact chicken-and-egg of #897 fault 1. No-op off Linux.
+  autoUpdater.on('appimage-filename-updated', (newPath: string) => {
+    if (process.platform !== 'linux') return;
+    try {
+      const launchPath = stableLaunchPath();
+      fs.mkdirSync(path.dirname(launchPath), { recursive: true });
+      pointStableLaunchPath(launchPath, newPath);
+      log.info('[Updater] Repointed the stable launch path to the updated AppImage:', newPath);
+    } catch (err) {
+      log.warn('[Updater] could not repoint the stable launch path after update:', err);
+    }
   });
 
   autoUpdater.checkForUpdates();

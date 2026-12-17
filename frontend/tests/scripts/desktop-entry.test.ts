@@ -6,8 +6,16 @@
  * with" dialog (and xdg-mime) has no handler to offer for a matou:// sign-in
  * link, and app.setAsDefaultProtocolClient is a Linux no-op.
  */
-import { describe, it, expect } from 'vitest';
-import { buildDesktopEntry, schemeHandlerMimeType, quoteExecPath } from '../../src-electron/desktop-entry';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import {
+  buildDesktopEntry,
+  schemeHandlerMimeType,
+  quoteExecPath,
+  pointStableLaunchPath,
+} from '../../src-electron/desktop-entry';
 
 const params = {
   name: 'Whakatōhea',
@@ -81,6 +89,70 @@ describe('quoteExecPath (#897)', () => {
     expect(quoteExecPath('/home/a$b/app.AppImage')).toBe('"/home/a\\$b/app.AppImage"');
     expect(quoteExecPath('/home/a"b/app.AppImage')).toBe('"/home/a\\"b/app.AppImage"');
     expect(quoteExecPath('/home/a`b/app.AppImage')).toBe('"/home/a\\`b/app.AppImage"');
+  });
+
+  it('doubles a literal percent so it is not read as a field code', () => {
+    // A bare path keeps its %% (safe), a quoted one too.
+    expect(quoteExecPath('/home/a%b/app.AppImage')).toBe('/home/a%%b/app.AppImage');
+    expect(quoteExecPath('/home/a %b/app.AppImage')).toBe('"/home/a %%b/app.AppImage"');
+  });
+});
+
+describe('pointStableLaunchPath (#897 fault 1)', () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'launchpath-'));
+  });
+  afterEach(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('creates the symlink when absent', () => {
+    const link = path.join(dir, 'app.AppImage');
+    const target = path.join(dir, 'App-1.0.0.AppImage');
+    fs.writeFileSync(target, 'x');
+    pointStableLaunchPath(link, target);
+    expect(fs.readlinkSync(link)).toBe(target);
+  });
+
+  it('retargets a stale symlink to the renamed AppImage (the update case)', () => {
+    const link = path.join(dir, 'app.AppImage');
+    const oldTarget = path.join(dir, 'App-1.0.0.AppImage');
+    const newTarget = path.join(dir, 'App-1.1.0.AppImage');
+    fs.symlinkSync(oldTarget, link); // old file already gone — dangling
+    fs.writeFileSync(newTarget, 'x');
+    pointStableLaunchPath(link, newTarget);
+    expect(fs.readlinkSync(link)).toBe(newTarget);
+  });
+
+  it('no-ops when the symlink already points at the target', () => {
+    const link = path.join(dir, 'app.AppImage');
+    const target = path.join(dir, 'App-1.0.0.AppImage');
+    fs.writeFileSync(target, 'x');
+    fs.symlinkSync(target, link);
+    // A no-op must not even call rm/symlink/rename — inject a throwing fs.
+    const sentinel = {
+      readlinkSync: fs.readlinkSync,
+      rmSync: () => {
+        throw new Error('should not be called');
+      },
+      symlinkSync: () => {
+        throw new Error('should not be called');
+      },
+      renameSync: () => {
+        throw new Error('should not be called');
+      },
+    };
+    expect(() => pointStableLaunchPath(link, target, sentinel)).not.toThrow();
+    expect(fs.readlinkSync(link)).toBe(target);
+  });
+
+  it('never deletes a real file that already is the target', () => {
+    const p = path.join(dir, 'app.AppImage');
+    fs.writeFileSync(p, 'running-binary');
+    pointStableLaunchPath(p, p);
+    expect(fs.existsSync(p)).toBe(true);
+    expect(fs.readFileSync(p, 'utf-8')).toBe('running-binary');
   });
 });
 

@@ -2,9 +2,12 @@
  * Linux .desktop entry generation for AppImage desktop integration (#532, #623).
  *
  * Kept out of electron-main.ts (which imports `electron` at module load) so the
- * generated content is unit-testable without an Electron runtime — same split
- * as kit-paths.ts.
+ * generated content — and the stable-launch-path symlink logic (#897) — is
+ * unit-testable without an Electron runtime, same split as kit-paths.ts. Only
+ * node builtins are imported here, never `electron`.
  */
+import nodeFs from 'fs';
+import path from 'path';
 
 export interface DesktopEntryParams {
   /** Human-readable app name (from the kit brand). */
@@ -78,11 +81,58 @@ Comment=${name} Community
  * itself carries a space.
  */
 export function quoteExecPath(execPath: string): string {
-  // Conservative "safe" set: anything outside it (space, tab, and the reserved
-  // characters `"'\\<>~|&;$*?#()` plus backtick) forces quoting.
-  if (/^[A-Za-z0-9_@%+=:,./-]+$/.test(execPath)) return execPath;
-  const escaped = execPath.replace(/(["`$\\])/g, '\\$1');
+  // A literal percent must be written `%%` — bare or quoted, the Desktop Entry
+  // parser reads `%<char>` as a field code (the `%U` appended by the caller is
+  // one such code) otherwise.
+  const pct = execPath.replace(/%/g, '%%');
+  // Conservative "safe" set: a bare field may contain only these characters (an
+  // escaped `%%` included). Anything outside it — a space, a tab, or a reserved
+  // character (`"'\\<>~|&;$*?#()` plus backtick) — forces quoting.
+  if (/^(?:%%|[A-Za-z0-9_@+=:,./-])+$/.test(pct)) return pct;
+  const escaped = pct.replace(/(["`$\\])/g, '\\$1');
   return `"${escaped}"`;
+}
+
+/** Minimal `fs` surface `pointStableLaunchPath` needs, so tests can inject one. */
+export interface LaunchPathFs {
+  readlinkSync(p: string): string;
+  rmSync(p: string, opts: { force: boolean }): void;
+  symlinkSync(target: string, p: string): void;
+  renameSync(from: string, to: string): void;
+}
+
+/**
+ * Point the stable, version-free launch path (`launchPath`) at the current
+ * AppImage (`target`) as a symlink, so the `.desktop` `Exec=` can name a path
+ * that does not carry the version (#897 fault 1).
+ *
+ * Called both on every launch (so the symlink retracks after an update renamed
+ * the AppImage) and from the updater's `appimage-filename-updated` handler (so
+ * an update applied on quit — which never relaunches the app — still leaves a
+ * live launcher).
+ *
+ * - No-ops when the symlink already points at `target` (avoids needless churn).
+ * - No-ops when `launchPath` already *is* `target` — an in-place update can
+ *   leave the stable path a real AppImage; deleting it would remove the running
+ *   binary.
+ * - Replaces atomically (symlink a temp name, then rename over) so the `Exec=`
+ *   target is never momentarily absent if interrupted mid-write.
+ */
+export function pointStableLaunchPath(launchPath: string, target: string, fs: LaunchPathFs = nodeFs): void {
+  try {
+    if (fs.readlinkSync(launchPath) === target) return;
+  } catch {
+    // launchPath is absent or not a symlink — fall through and (re)create it.
+  }
+  if (path.resolve(launchPath) === path.resolve(target)) return;
+  const tmp = `${launchPath}.tmp-${process.pid}`;
+  try {
+    fs.rmSync(tmp, { force: true });
+  } catch {
+    // best effort — a leftover temp from a crashed write
+  }
+  fs.symlinkSync(target, tmp);
+  fs.renameSync(tmp, launchPath);
 }
 
 /** The MimeType declaration for a scheme, e.g. `x-scheme-handler/matou`. */
