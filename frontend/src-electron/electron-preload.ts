@@ -22,6 +22,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
   onUpdateDownloaded: (callback: () => void) => {
     ipcRenderer.once('update-downloaded', () => callback());
   },
+  // Lets the banner read the already-downloaded state on mount, covering the
+  // case where the download finished before the renderer registered its
+  // one-shot listener above (#895).
+  isUpdateDownloaded: () => ipcRenderer.invoke('is-update-downloaded'),
   installUpdate: () => ipcRenderer.invoke('install-update'),
   notify: (payload: { title: string; body: string; data?: Record<string, string> }) =>
     ipcRenderer.send('notify', payload),
