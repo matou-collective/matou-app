@@ -470,6 +470,17 @@ export function membershipSchemaSaid(d: CommunityDescriptor): string {
 }
 
 /**
+ * The committee schema SAID this community issues its komiti credentials under
+ * (`schemas.committee.said`), or `''` when the descriptor names none. One shared
+ * schema titled "IDSS Komiti Membership" backs every komiti credential (Finance,
+ * Founding Member, Administrator), so the wallet uses this to recognise such a
+ * credential and NOT surface the shared schema title as its name (#901).
+ */
+export function committeeSchemaSaid(d: CommunityDescriptor): string {
+  return d.schemas.committee?.said || '';
+}
+
+/**
  * The Membership schema OOBI from the descriptor's `schemas` block, or
  * `undefined` when the document names none (a coa-shared backend, whose schema
  * OOBI comes from the legacy org config or the dev schema server instead).

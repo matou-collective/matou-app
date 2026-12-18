@@ -11,7 +11,7 @@
  * itself, so the rest of the `includeCESR` export is noise to it.
  */
 
-import { credentialTitle, titleCaseCommittee } from 'src/lib/credentialAppearance';
+import { credentialTitle, legacyCredentialName, titleCaseCommittee } from 'src/lib/credentialAppearance';
 import { STEWARD_ROLE } from 'src/lib/spaces/steward';
 import {
   credentialCardServiceName,
@@ -260,8 +260,14 @@ export function credentialCard(
   community = '',
 ): CredentialCardModel {
   const credential = toWalletCredential(asRecord(cred));
-  const kindLabel = kindLabelFor(schemaKinds[credential.schemaSaid] ?? '');
-  const name = credentialTitle(credential, credential.schemaTitle || kindLabel);
+  const kindKey = schemaKinds[credential.schemaSaid] ?? '';
+  const kindLabel = kindLabelFor(kindKey);
+  // A committee schema is shared by every komiti credential, so its title names
+  // none of them (#901) — fall back to the kind label, never that title.
+  const name = credentialTitle(
+    credential,
+    legacyCredentialName(kindKey === 'committee', credential.schemaTitle, kindLabel),
+  );
   const issuedOn = formatIssueDate(credential.issuedAt);
   const role = credential.role.trim();
   return {
