@@ -34,7 +34,10 @@ import { getMyProfiles, createOrUpdateProfile, type ObjectPayload } from 'src/li
 
 /** The outcome of one backfill run, for logging and the boot caller. */
 export type ProfileBackfillAction =
-  | { action: 'none'; reason: 'no-descriptor' | 'no-profile' | 'no-fill' | 'not-steward-member' }
+  | {
+      action: 'none';
+      reason: 'no-descriptor' | 'no-profile' | 'no-fill' | 'not-steward-member' | 'write-failed';
+    }
   | { action: 'filled'; displayName: string; emailFilled: boolean };
 
 /** Injectable side-effects; production defaults resolve the real client/stores. */
@@ -44,8 +47,13 @@ export interface ProfileBackfillDeps {
   holderAid(): string;
   /** The member's own SharedProfile (latest version), or `null` when none exists. */
   getSharedProfile(): Promise<ObjectPayload | null>;
-  /** Full-replace the SharedProfile with `data` under its existing `id`. */
-  saveProfile(id: string, data: Record<string, unknown>): Promise<void>;
+  /**
+   * Full-replace the SharedProfile with `data` under its existing `id`. Returns
+   * whether the write was accepted — the backend validates the full payload
+   * against the SharedProfile schema and rejects it (e.g. a missing required
+   * field) rather than throwing, so the caller must check the result (#903).
+   */
+  saveProfile(id: string, data: Record<string, unknown>): Promise<{ success: boolean; error?: string }>;
 }
 
 function latest(profiles: ObjectPayload[] | undefined): ObjectPayload | null {
@@ -69,9 +77,7 @@ function defaultDeps(): ProfileBackfillDeps {
     listCredentials,
     holderAid: () => identity.aidPrefix ?? '',
     getSharedProfile: async () => latest((await getMyProfiles())['SharedProfile']),
-    saveProfile: async (id, data) => {
-      await createOrUpdateProfile('SharedProfile', data, { id });
-    },
+    saveProfile: async (id, data) => createOrUpdateProfile('SharedProfile', data, { id }),
   };
 }
 
@@ -112,9 +118,17 @@ export function useProfileBackfill(deps: ProfileBackfillDeps = defaultDeps()) {
     const patch = decideProfileBackfill(current, credentialIdentity(membership));
     if (!patch) return { action: 'none', reason: 'no-fill' };
 
-    // Full-replace: merge the patch onto the existing data so no other field
-    // is lost (the profiles endpoint replaces the whole object).
-    await deps.saveProfile(profile.id, { ...profile.data, ...patch });
+    // Full-replace: merge the patch onto the existing data so no other field is
+    // lost (the profiles endpoint replaces the whole object). The founder's
+    // SharedProfile is seeded by HandleCreateCommunity without the required
+    // `status` field, so a plain merge would be rejected by the schema (#903) —
+    // supply the approved founder's status when none is recorded, never
+    // overwriting one the profile already carries.
+    const data: Record<string, unknown> = { ...profile.data, ...patch };
+    if (!String(data.status ?? '').trim()) data.status = 'approved';
+
+    const result = await deps.saveProfile(profile.id, data);
+    if (!result.success) return { action: 'none', reason: 'write-failed' };
     return {
       action: 'filled',
       displayName: patch.displayName,

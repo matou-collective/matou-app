@@ -138,7 +138,7 @@ function deps(over: Partial<ProfileBackfillDeps> = {}): ProfileBackfillDeps {
     listCredentials: vi.fn(async () => [membershipCred]),
     holderAid: () => ME,
     getSharedProfile: vi.fn(async () => sharedProfile({ aid: ME, displayName: '', publicEmail: '' })),
-    saveProfile: vi.fn(async () => undefined),
+    saveProfile: vi.fn(async () => ({ success: true })),
     ...over,
   };
 }
@@ -147,7 +147,7 @@ describe('useProfileBackfill.run (part 2 orchestration)', () => {
   it('fills a blank profile and preserves its other fields', async () => {
     const d = deps({
       getSharedProfile: vi.fn(async () =>
-        sharedProfile({ aid: ME, displayName: '', publicEmail: '', bio: 'kept' }),
+        sharedProfile({ aid: ME, displayName: '', publicEmail: '', status: 'approved', bio: 'kept' }),
       ),
     });
     const action = await useProfileBackfill(d).run();
@@ -156,8 +156,38 @@ describe('useProfileBackfill.run (part 2 orchestration)', () => {
       aid: ME,
       displayName: 'Ben Tairea',
       publicEmail: 'ben@whakatohea.nz',
+      status: 'approved',
       bio: 'kept',
     });
+  });
+
+  it('supplies the required status when the seeded founder profile omits it', async () => {
+    // HandleCreateCommunity seeds the founder SharedProfile without `status`,
+    // which is Required by the schema — the full-replace write would 400 unless
+    // the backfill fills it (#903). The founder is an approved member.
+    const d = deps({
+      getSharedProfile: vi.fn(async () => sharedProfile({ aid: ME, displayName: '', publicEmail: '' })),
+    });
+    const action = await useProfileBackfill(d).run();
+    expect(action.action).toBe('filled');
+    const [, data] = (d.saveProfile as ReturnType<typeof vi.fn>).mock.calls[0]!;
+    expect(data).toMatchObject({ displayName: 'Ben Tairea', status: 'approved' });
+  });
+
+  it('never overwrites a status the profile already carries', async () => {
+    const d = deps({
+      getSharedProfile: vi.fn(async () => sharedProfile({ aid: ME, displayName: '', publicEmail: '', status: 'pending' })),
+    });
+    await useProfileBackfill(d).run();
+    const [, data] = (d.saveProfile as ReturnType<typeof vi.fn>).mock.calls[0]!;
+    expect((data as { status: string }).status).toBe('pending');
+  });
+
+  it('a rejected write surfaces as write-failed, never a false "filled"', async () => {
+    const d = deps({
+      saveProfile: vi.fn(async () => ({ success: false, error: 'validation failed' })),
+    });
+    expect(await useProfileBackfill(d).run()).toEqual({ action: 'none', reason: 'write-failed' });
   });
 
   it('leaves a set name alone without even listing credentials', async () => {

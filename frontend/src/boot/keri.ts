@@ -90,6 +90,8 @@ async function runProfileBackfill(): Promise<void> {
   const action = await useProfileBackfill().run();
   if (action.action === 'filled') {
     console.log('[KERI Boot] SharedProfile name backfilled from Membership credential');
+  } else if (action.action === 'none' && action.reason === 'write-failed') {
+    console.warn('[KERI Boot] SharedProfile name backfill write was rejected — left for a later boot');
   }
 }
 

@@ -19,10 +19,9 @@ import { getCommunityDescriptor } from 'src/lib/clientConfig';
 import { useKERIClient } from 'src/lib/keri/client';
 import { useIdentityStore } from 'src/stores/identity';
 import { getSigner } from 'src/lib/signin/signer';
-import type { HeldCredential } from 'src/lib/signin/credential';
+import { credentialIdentity, type HeldCredential } from 'src/lib/signin/credential';
 import { type CommunityDescriptor, type RecordedSpaces } from 'src/lib/descriptor';
 import { findStewardCredential } from 'src/lib/spaces/steward';
-import { credentialIdentity } from 'src/lib/signin/credential';
 import {
   fetchSpacesChallenge,
   postSpacesToDoor,
