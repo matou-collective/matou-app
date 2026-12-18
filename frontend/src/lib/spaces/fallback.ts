@@ -62,6 +62,44 @@ export function decideFallbackPosture(d: CommunityDescriptor): PostureDecision {
   return { posture: 'create-fallback' };
 }
 
+/** The founder's name/email, carried from their Membership credential into the
+ *  space-creation request so the seeded SharedProfile is not blank (#903). */
+export interface AdminProfile {
+  name: string;
+  email: string;
+}
+
+/** The body posted to `POST /api/v1/spaces/community`. The backend seeds the
+ *  founder's SharedProfile `displayName`/`publicEmail` from `adminName`/
+ *  `adminEmail`; sending them (not just AID) is what keeps the founder from
+ *  showing as "Unknown" (#903). */
+export interface CommunitySpacesRequestBody {
+  orgAid: string;
+  orgName: string;
+  adminAid: string;
+  adminName: string;
+  adminEmail: string;
+}
+
+/**
+ * Build the space-creation request body from the descriptor, the founding
+ * steward's AID and the name/email read off their Membership credential. Pure
+ * so the request shape is unit-testable without a live backend (#903).
+ */
+export function communitySpacesRequestBody(
+  descriptor: CommunityDescriptor,
+  adminAid: string,
+  admin: AdminProfile,
+): CommunitySpacesRequestBody {
+  return {
+    orgAid: descriptor.community?.aid ?? '',
+    orgName: descriptor.community?.name ?? '',
+    adminAid,
+    adminName: admin.name,
+    adminEmail: admin.email,
+  };
+}
+
 /** What the fallback needs, resolved by the composable (or faked in tests). */
 export interface SpaceFallbackInput {
   /** The community steward API base — the descriptor's `api_url`. */
@@ -70,6 +108,9 @@ export interface SpaceFallbackInput {
   aid: string;
   /** The SAID of the steward credential to present. */
   credentialSaid: string;
+  /** The founder's name/email, read off the steward credential, to seed their
+   *  SharedProfile at creation so they are not shown as "Unknown" (#903). */
+  admin: AdminProfile;
 }
 
 /** The side-effecting dependencies, injected for testability. */
@@ -77,9 +118,11 @@ export interface SpaceFallbackDeps {
   /**
    * Create the community's three spaces through the shared package (over the
    * backend) and return their IDs. Founding's own creation is out of scope;
-   * this is the same package, MA1.
+   * this is the same package, MA1. `admin` carries the founder's name/email
+   * (from their Membership credential) so the backend seeds a named
+   * SharedProfile rather than a blank one (#903).
    */
-  createSpaces(): Promise<RecordedSpaces>;
+  createSpaces(admin: AdminProfile): Promise<RecordedSpaces>;
   /** GET the door's challenge and the address to sign over. */
   fetchChallenge(apiUrl: string): Promise<Awaited<ReturnType<typeof fetchSpacesChallenge>>>;
   /** Sign a bound message with the member's cached signer. */
@@ -140,10 +183,11 @@ export async function runSpaceFallback(
   input: SpaceFallbackInput,
   deps: SpaceFallbackDeps,
 ): Promise<SpaceFallbackResult> {
-  const { apiUrl, aid, credentialSaid } = input;
+  const { apiUrl, aid, credentialSaid, admin } = input;
 
-  // Create the three spaces first — the door records IDs, so we need them.
-  const created = await deps.createSpaces();
+  // Create the three spaces first — the door records IDs, so we need them. The
+  // founder's name/email ride along so the seeded SharedProfile is named (#903).
+  const created = await deps.createSpaces(admin);
 
   // Fetch the challenge and the door address to sign OVER (the door's own
   // address, not the sign-in site's). A door we cannot reach leaves the spaces

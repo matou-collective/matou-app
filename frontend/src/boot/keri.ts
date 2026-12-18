@@ -77,6 +77,22 @@ async function runFirstStewardFallback(): Promise<void> {
   }
 }
 
+/**
+ * Backfill a blank SharedProfile name/email from the held Membership credential
+ * (issue #903). Communities founded through the IDSS operator app before the
+ * space-creation fallback carried the founder's name/email hold a SharedProfile
+ * with an empty `displayName`, so the founder shows as "Unknown"; this fills it
+ * from the credential they already hold. A name the member has set is left
+ * alone. Lazily imported and best-effort — it never throws into boot.
+ */
+async function runProfileBackfill(): Promise<void> {
+  const { useProfileBackfill } = await import('src/composables/useProfileBackfill');
+  const action = await useProfileBackfill().run();
+  if (action.action === 'filled') {
+    console.log('[KERI Boot] SharedProfile name backfilled from Membership credential');
+  }
+}
+
 async function restoreIdentity(
   identityStore: ReturnType<typeof useIdentityStore>,
   onboardingStore: ReturnType<typeof useOnboardingStore>
@@ -108,9 +124,19 @@ async function restoreIdentity(
       // the community's steward API; every other posture (no content layer, IDs
       // already recorded, or no steward credential) is a no-op. Best-effort and
       // non-blocking — it never throws into boot.
-      runFirstStewardFallback().catch((err) => {
-        console.warn('[KERI Boot] Space-creation fallback deferred:', err);
-      });
+      runFirstStewardFallback()
+        .catch((err) => {
+          console.warn('[KERI Boot] Space-creation fallback deferred:', err);
+        })
+        .finally(() => {
+          // After the fallback settles (part 1 seeds a named profile for new
+          // communities), backfill any still-blank SharedProfile name from the
+          // held Membership credential — the retroactive fix for communities
+          // founded before part 1 (#903). Best-effort; never breaks boot.
+          runProfileBackfill().catch((err) => {
+            console.warn('[KERI Boot] Profile backfill deferred:', err);
+          });
+        });
     } else if (result.success) {
       console.log('[KERI Boot] Session restored but no AID found');
     } else if (result.error) {

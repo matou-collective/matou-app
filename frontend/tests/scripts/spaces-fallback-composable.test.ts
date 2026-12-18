@@ -19,7 +19,12 @@ const MEMBERSHIP = 'EMembershipSchemaSAID00000000000000000000000';
 const ME = 'EOperatorBenAID00000000000000000000000000000';
 
 const stewardCred: HeldCredential = {
-  sad: { d: 'ECred', i: COMMUNITY, s: MEMBERSHIP, a: { i: ME, role: 'operator' } },
+  sad: {
+    d: 'ECred',
+    i: COMMUNITY,
+    s: MEMBERSHIP,
+    a: { i: ME, role: 'operator', name: 'Ben Tairea', email: 'ben@whakatohea.nz' },
+  },
 };
 const memberCred: HeldCredential = {
   sad: { d: 'ECred2', i: COMMUNITY, s: MEMBERSHIP, a: { i: ME, role: 'member' } },
@@ -74,7 +79,9 @@ describe('useSpaceFallback.run — posture gating', () => {
     const action = await useSpaceFallback(deps(goldenAnysync, [memberCred, stewardCred], fb)).run();
     expect(action.action).toBe('fallback');
     if (action.action === 'fallback') expect(action.result.outcome).toBe('created');
-    expect(fb.createSpaces).toHaveBeenCalled();
+    // The founder's name/email are read off the steward credential and carried
+    // into creation so the seeded SharedProfile is named, not "Unknown" (#903).
+    expect(fb.createSpaces).toHaveBeenCalledWith({ name: 'Ben Tairea', email: 'ben@whakatohea.nz' });
     expect(fb.postSpaces).toHaveBeenCalled();
   });
 

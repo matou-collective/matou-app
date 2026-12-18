@@ -41,6 +41,14 @@ export interface HeldCredential {
       /** The issuance timestamp (ISO-8601). */
       dt?: string;
       /**
+       * The member's full name, as the IDSS operator app writes it onto the
+       * Membership credential at founding (idss `identityLegs.ts`). Used to seed
+       * the founder's SharedProfile `displayName` (#903).
+       */
+      name?: string;
+      /** The member's email, written beside `name` on the Membership credential. */
+      email?: string;
+      /**
        * The definition slug a committee-schema credential carries (e.g.
        * `administrator`, `finance`). It is what tells one credential of the
        * shared committee schema from another, and what a door names in `cred=`.
@@ -169,6 +177,26 @@ export function isOperatorMembership(
 export function credentialSlug(cred: HeldCredential): string {
   const slug = cred.sad?.a?.committee;
   return typeof slug === 'string' ? slug.trim() : '';
+}
+
+/** The member's own name and email as their Membership credential carries them. */
+export interface CredentialIdentity {
+  /** The member's full name (`sad.a.name`); blank when the credential has none. */
+  name: string;
+  /** The member's email (`sad.a.email`); blank when the credential has none. */
+  email: string;
+}
+
+/**
+ * Read the member's name and email from a Membership credential's attribute
+ * block (`sad.a.name`/`sad.a.email`) — what the IDSS operator app writes at
+ * founding. Both are trimmed; a missing or non-string field reads as blank. A
+ * nullish credential reads as blank on both (#903).
+ */
+export function credentialIdentity(cred?: HeldCredential | null): CredentialIdentity {
+  const a = cred?.sad?.a;
+  const str = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
+  return { name: str(a?.name), email: str(a?.email) };
 }
 
 /**
