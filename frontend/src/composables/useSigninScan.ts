@@ -43,6 +43,19 @@ export function signinLinkToLocation(text: string): RouteLocationRaw | null {
   };
 }
 
+/**
+ * The "this link is for another community" route (#893). It carries the link's
+ * door — the fact, shown as the address — and the community name the link
+ * claimed. Only the OS deep-link handler routes here: a link the member scans
+ * or pastes inside the app is a deliberate act and keeps the first-contact
+ * prompt (WS-A1, #535).
+ */
+export function foreignSigninLocation(ask: { door: string; community: string }): RouteLocationRaw {
+  const query: Record<string, string> = { door: ask.door };
+  if (ask.community) query.name = ask.community;
+  return { name: 'signin-foreign', query };
+}
+
 /** The result of an attempted scan, for the caller to surface. */
 export type ScanOutcome =
   | { status: 'navigated' }
@@ -74,6 +87,10 @@ export async function scanSigninCode(router: Router): Promise<ScanOutcome> {
  *  (#688) — so it takes the same route to the same card. */
 export async function routeSigninText(router: Router, text: string): Promise<ScanOutcome> {
   const trimmed = text.trim();
+  // No door check here: scanning or pasting a code inside this app is the
+  // member's own choice of app, so a site the app has not met goes to the
+  // first-contact prompt (WS-A1, #535), not the #893 refusal. That refusal is
+  // for links the OS delivered, where the member did not choose the app.
   const location = signinLinkToLocation(trimmed);
   if (!location) return { status: 'not-a-code' };
   await router.push(location);

@@ -3,7 +3,16 @@
  * pasted `matou://signin` link becomes the approve-card route location; other
  * text is reported as "not a code" beside the pairing link.
  */
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+
+// The scanner must NOT ask the door check (#893, option B): a code the member
+// scans or pastes inside the app keeps first contact (#535). The mock answers
+// "foreign" so a guard creeping back in here would fail these tests.
+const isDoorForThisApp = vi.fn(async (_door: string) => false);
+vi.mock('src/lib/signin/foreignDoor', () => ({
+  isDoorForThisApp: (door: string) => isDoorForThisApp(door),
+}));
+
 import { signinLinkToLocation, routeSigninText } from 'src/composables/useSigninScan';
 import type { Router } from 'vue-router';
 import { parseSigninLink, signinAskFromQuery } from 'src/lib/signin/link';
@@ -68,6 +77,10 @@ describe('signinLinkToLocation — a control-panel code', () => {
 });
 
 describe('routeSigninText', () => {
+  beforeEach(() => {
+    isDoorForThisApp.mockClear();
+  });
+
   it('pushes the approve-card route for a valid link', async () => {
     const push = vi.fn(async () => undefined);
     const router = { push } as unknown as Router;
@@ -77,6 +90,24 @@ describe('routeSigninText', () => {
       name: 'signin-approve',
       query: { door: 'https://d.nz', present: 'https://d.nz/p', c: 'n1' },
     });
+  });
+
+  it("sends a scanned link for a door the app has not met to the approve route — first contact stays reachable (#893 option B, #535)", async () => {
+    const push = vi.fn(async () => undefined);
+    const router = { push } as unknown as Router;
+    const outcome = await routeSigninText(
+      router,
+      'matou://signin?door=https://id.other.nz/login&present=https://id.other.nz/p&c=n1&name=Other%20Community',
+    );
+    expect(outcome).toEqual({ status: 'navigated' });
+    expect(isDoorForThisApp).not.toHaveBeenCalled();
+    expect(push).toHaveBeenCalledTimes(1);
+    expect(push).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: 'signin-approve',
+        query: expect.objectContaining({ door: 'https://id.other.nz/login' }),
+      }),
+    );
   });
 
   it('reports not-a-code and does not navigate for junk', async () => {

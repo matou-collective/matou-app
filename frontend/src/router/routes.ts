@@ -159,6 +159,16 @@ const routes: RouteRecordRaw[] = [
     name: 'signin-approve',
     component: () => import('pages/SigninApprovePage.vue'),
   },
+  {
+    // "This sign-in link is for another community" (#893, idss #2647). Reached
+    // only when the OS opens this app with a `matou://signin` link whose door
+    // is not this app's community — every branded kit claims the one
+    // `matou://` scheme, so the OS may open the wrong app. A code scanned or
+    // pasted inside the app goes to the approve route instead (first contact).
+    path: '/signin/other-community',
+    name: 'signin-foreign',
+    component: () => import('pages/SigninForeignPage.vue'),
+  },
   // Always leave this as last one
   {
     path: '/:catchAll(.*)*',
