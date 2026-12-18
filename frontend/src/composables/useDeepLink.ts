@@ -79,10 +79,13 @@ export async function handleDeepLink(raw: string): Promise<void> {
     if (!ask) return; // malformed — stay home, as before
     // Every branded kit claims the one `matou://` scheme, so the OS may have
     // opened THIS app for a link that is another community's sign-in (#893,
-    // idss #2647). If the link's door is not this app's community, do not show
-    // this app's own approve card — say which community the link is for.
+    // idss #2647). The member did not choose this app, so if the link's door is
+    // not this app's community, do not show this app's own approve card or its
+    // first-contact prompt — say which sign-in site the link is for. (A code
+    // the member scans or pastes inside the app is not checked here; that path
+    // keeps first contact, #535.)
     if (!(await isDoorForThisApp(ask.door))) {
-      if (router) await router.push(foreignSigninLocation(ask.community));
+      if (router) await router.push(foreignSigninLocation(ask));
       return;
     }
     const location = signinLinkToLocation(url);

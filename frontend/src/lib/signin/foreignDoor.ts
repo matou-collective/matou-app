@@ -14,9 +14,11 @@
  * Ben's ruling on #893 (2026-12-13): compare the door to the home door and the
  * known doors; a link for another community is NOT answered with this app's own
  * approve card — the app says which community the link is for and that this app
- * is not that community's app. This is the single place that decision is made,
- * shared by the OS deep-link handler (`useDeepLink`) and the in-app scanner
- * (`useSigninScan`).
+ * is not that community's app. Ben's ruling of 2026-12-18 (option B): only the
+ * OS deep-link handler (`useDeepLink`) asks this question. The in-app scanner
+ * and paste (`useSigninScan`) do not — a member who opens this app and scans a
+ * code chose the app, so an unmet door there keeps the first-contact prompt
+ * (WS-A1, #535), which is also how the known doors grow past the home door.
  */
 
 import { getSigninUrl } from 'src/lib/clientConfig';

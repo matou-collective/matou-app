@@ -15,7 +15,6 @@
 import type { RouteLocationRaw, Router } from 'vue-router';
 import { scanPairingQr, ScanUnavailableError } from 'src/lib/barcode';
 import { parseSigninLink } from 'src/lib/signin/link';
-import { isDoorForThisApp } from 'src/lib/signin/foreignDoor';
 
 /**
  * Turn a `matou://signin?…` link into the approve-card route location, carrying
@@ -45,12 +44,16 @@ export function signinLinkToLocation(text: string): RouteLocationRaw | null {
 }
 
 /**
- * The approve-card route carries a sign-in link's fields; the "this link is for
- * another community" route carries only the community name the link claimed, so
- * the refusal page can say which community the link is for (#893).
+ * The "this link is for another community" route (#893). It carries the link's
+ * door — the fact, shown as the address — and the community name the link
+ * claimed. Only the OS deep-link handler routes here: a link the member scans
+ * or pastes inside the app is a deliberate act and keeps the first-contact
+ * prompt (WS-A1, #535).
  */
-export function foreignSigninLocation(community: string): RouteLocationRaw {
-  return { name: 'signin-foreign', query: community ? { name: community } : {} };
+export function foreignSigninLocation(ask: { door: string; community: string }): RouteLocationRaw {
+  const query: Record<string, string> = { door: ask.door };
+  if (ask.community) query.name = ask.community;
+  return { name: 'signin-foreign', query };
 }
 
 /** The result of an attempted scan, for the caller to surface. */
@@ -58,10 +61,6 @@ export type ScanOutcome =
   | { status: 'navigated' }
   | { status: 'dismissed' }
   | { status: 'not-a-code' }
-  // The scanned code is a well-formed sign-in link, but for another community's
-  // app — not this app's home door or a trusted one (#893). Routed to the
-  // refusal page naming the community; never this app's own approve card.
-  | { status: 'foreign-door'; community: string }
   | { status: 'unavailable'; reason: 'unsupported' | 'permission-denied' }
   | { status: 'error' };
 
@@ -88,16 +87,10 @@ export async function scanSigninCode(router: Router): Promise<ScanOutcome> {
  *  (#688) — so it takes the same route to the same card. */
 export async function routeSigninText(router: Router, text: string): Promise<ScanOutcome> {
   const trimmed = text.trim();
-  const ask = parseSigninLink(trimmed);
-  if (!ask) return { status: 'not-a-code' };
-
-  // A sign-in link for another community's app is not answered with this app's
-  // own approve card — the app says which community the link is for (#893).
-  if (!(await isDoorForThisApp(ask.door))) {
-    await router.push(foreignSigninLocation(ask.community));
-    return { status: 'foreign-door', community: ask.community };
-  }
-
+  // No door check here: scanning or pasting a code inside this app is the
+  // member's own choice of app, so a site the app has not met goes to the
+  // first-contact prompt (WS-A1, #535), not the #893 refusal. That refusal is
+  // for links the OS delivered, where the member did not choose the app.
   const location = signinLinkToLocation(trimmed);
   if (!location) return { status: 'not-a-code' };
   await router.push(location);

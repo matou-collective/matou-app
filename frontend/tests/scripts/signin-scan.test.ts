@@ -5,9 +5,10 @@
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-// The door check (#893) has its own unit test against the real store; here we
-// drive routing, so mock it to a controllable verdict (default: this app's).
-const isDoorForThisApp = vi.fn(async (_door: string) => true);
+// The scanner must NOT ask the door check (#893, option B): a code the member
+// scans or pastes inside the app keeps first contact (#535). The mock answers
+// "foreign" so a guard creeping back in here would fail these tests.
+const isDoorForThisApp = vi.fn(async (_door: string) => false);
 vi.mock('src/lib/signin/foreignDoor', () => ({
   isDoorForThisApp: (door: string) => isDoorForThisApp(door),
 }));
@@ -78,7 +79,6 @@ describe('signinLinkToLocation — a control-panel code', () => {
 describe('routeSigninText', () => {
   beforeEach(() => {
     isDoorForThisApp.mockClear();
-    isDoorForThisApp.mockResolvedValue(true);
   });
 
   it('pushes the approve-card route for a valid link', async () => {
@@ -92,16 +92,22 @@ describe('routeSigninText', () => {
     });
   });
 
-  it('routes a link for another community to the refusal page, naming it (#893)', async () => {
-    isDoorForThisApp.mockResolvedValue(false);
+  it("sends a scanned link for a door the app has not met to the approve route — first contact stays reachable (#893 option B, #535)", async () => {
     const push = vi.fn(async () => undefined);
     const router = { push } as unknown as Router;
     const outcome = await routeSigninText(
       router,
       'matou://signin?door=https://id.other.nz/login&present=https://id.other.nz/p&c=n1&name=Other%20Community',
     );
-    expect(outcome).toEqual({ status: 'foreign-door', community: 'Other Community' });
-    expect(push).toHaveBeenCalledWith({ name: 'signin-foreign', query: { name: 'Other Community' } });
+    expect(outcome).toEqual({ status: 'navigated' });
+    expect(isDoorForThisApp).not.toHaveBeenCalled();
+    expect(push).toHaveBeenCalledTimes(1);
+    expect(push).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: 'signin-approve',
+        query: expect.objectContaining({ door: 'https://id.other.nz/login' }),
+      }),
+    );
   });
 
   it('reports not-a-code and does not navigate for junk', async () => {

@@ -137,13 +137,19 @@ describe('handleDeepLink', () => {
     await handleDeepLink(SIGNIN);
     expect(isDoorForThisApp).toHaveBeenCalledWith('https://id.example.nz/login');
     expect(push).toHaveBeenCalledTimes(1);
-    expect(push).toHaveBeenCalledWith({ name: 'signin-foreign', query: { name: 'Home' } });
+    expect(push).toHaveBeenCalledWith({
+      name: 'signin-foreign',
+      query: { door: 'https://id.example.nz/login', name: 'Home' },
+    });
   });
 
   it('routes an unlock code for another community to the refusal page too (#893)', async () => {
     isDoorForThisApp.mockResolvedValue(false);
     await handleDeepLink(UNLOCK_HOP);
-    expect(push).toHaveBeenCalledWith({ name: 'signin-foreign', query: { name: 'Home' } });
+    expect(push).toHaveBeenCalledWith({
+      name: 'signin-foreign',
+      query: { door: 'https://id.example.nz/login', name: 'Home' },
+    });
   });
 
   it('pushes the approve card for the link as Windows delivers it (slash after the host)', async () => {

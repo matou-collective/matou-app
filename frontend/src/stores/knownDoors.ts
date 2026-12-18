@@ -41,7 +41,7 @@ const STORAGE_KEY = 'matou_known_doors';
 const HOME_KEY = 'matou_home_door';
 
 /** Strip a trailing slash so `https://id.example.nz/` and `…nz` are one door.
- *  Exported as {@link normalizeDoor} so the deep-link / scanner door check
+ *  Exported as {@link normalizeDoor} so the deep-link door check
  *  (`isDoorForThisApp`) compares a link's door against the descriptor's home
  *  door with the byte-for-byte-same rule this store keys on (#893). */
 export function normalizeDoor(url: string): string {

@@ -161,10 +161,10 @@ const routes: RouteRecordRaw[] = [
   },
   {
     // "This sign-in link is for another community" (#893, idss #2647). Reached
-    // when the scanner reads, or the OS opens, a `matou://signin` code whose
-    // door is not this app's community — every branded kit claims the one
-    // `matou://` scheme, so the OS may open the wrong app. Standalone, like the
-    // approve card, since it too can be reached straight from a door.
+    // only when the OS opens this app with a `matou://signin` link whose door
+    // is not this app's community — every branded kit claims the one
+    // `matou://` scheme, so the OS may open the wrong app. A code scanned or
+    // pasted inside the app goes to the approve route instead (first contact).
     path: '/signin/other-community',
     name: 'signin-foreign',
     component: () => import('pages/SigninForeignPage.vue'),

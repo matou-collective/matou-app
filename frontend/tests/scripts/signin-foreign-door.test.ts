@@ -1,9 +1,9 @@
 /**
  * The sign-in door check (#893, idss #2647). Every branded kit claims the one
  * `matou://` scheme, so the OS can open the wrong community's app for a sign-in
- * link. `isDoorForThisApp` is the single decision both the OS deep-link handler
- * and the in-app scanner share: a link's `door` belongs to this app only when
- * it is the app's home door or a door the member has already trusted.
+ * link. `isDoorForThisApp` is the decision the OS deep-link handler asks (the
+ * in-app scanner does not — option B): a link's `door` belongs to this app only
+ * when it is the app's home door or a door the member has already trusted.
  *
  * This drives the REAL knownDoors store (only secureStorage + the descriptor's
  * getSigninUrl are faked), so the home-door / trusted-door / foreign-door
