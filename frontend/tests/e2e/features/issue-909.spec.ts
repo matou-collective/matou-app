@@ -94,7 +94,9 @@ test.describe('archiving a contribution is prompt (#909)', () => {
     // Open the contribution detail, then the edit form, then its Danger Zone
     // archive action — the path a lead/steward takes to archive a contribution.
     await adminPage.getByText(taskTitle).first().click();
-    await adminPage.getByRole('button', { name: /edit contribution/i }).first().click();
+    // The detail dialog's edit control is an icon-only button; its text lives in
+    // a hidden tooltip, so match it by class as the other specs do.
+    await adminPage.locator('.title-edit-btn').first().click();
     await adminPage.getByRole('button', { name: /delete contribution/i }).click();
 
     // The confirm-archive dialog is up.
