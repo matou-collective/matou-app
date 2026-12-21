@@ -788,3 +788,92 @@ func TestContributionsHandler_Close_ParentAtZero(t *testing.T) {
 		t.Errorf("parent not closed without a budget: %+v", got)
 	}
 }
+
+// TestContributionsHandler_ApproveSub_Broadcasts asserts the approve-sub handler
+// broadcasts a status-tracking SSE event (mirroring confirm/offer) so the UI
+// refreshes promptly instead of waiting on the slow any-sync event. See #910.
+func TestContributionsHandler_ApproveSub_Broadcasts(t *testing.T) {
+	newSub := func(t *testing.T, assignee string) (*ContributionsHandler, chan SSEEvent, *contributions.Contribution) {
+		t.Helper()
+		handler := setupTestContributionsHandler()
+		broker := NewEventBroker()
+		handler.SetBroker(broker)
+		events := broker.Subscribe()
+		ctx := context.Background()
+		spaceID := resolveCommunitySpaceID(httptest.NewRequest(http.MethodGet, "/", nil), handler.spaceManager)
+		parent, err := handler.service.CreateContribution(ctx, spaceID, &contributions.CreateContributionRequest{
+			ProjectID: "proj-1", Title: "parent", Description: "p",
+			ContributionType: contributions.ProposalTypeTechnical, Priority: contributions.PriorityMedium,
+			CreatedBy: "lead-1", Objectives: []string{"o"}, Deliverables: []string{"d"},
+			AcceptanceCriteria: []string{"a"},
+		})
+		if err != nil {
+			t.Fatalf("create parent: %v", err)
+		}
+		child, err := handler.service.CreateContribution(ctx, spaceID, &contributions.CreateContributionRequest{
+			ProjectID: "proj-1", Title: "child", Description: "c",
+			ContributionType: contributions.ProposalTypeTechnical, Priority: contributions.PriorityMedium,
+			CreatedBy: "lead-1", Objectives: []string{"o"}, Deliverables: []string{"d"},
+			AcceptanceCriteria: []string{"a"}, ParentContributionID: parent.ID,
+			AssignedContributorID: assignee,
+		})
+		if err != nil {
+			t.Fatalf("create child: %v", err)
+		}
+		return handler, events, child
+	}
+
+	approve := func(h *ContributionsHandler, id string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/contributions/"+id+"/approve-sub", nil)
+		w := httptest.NewRecorder()
+		h.HandleApproveSub(w, req)
+		return w
+	}
+
+	t.Run("unassigned sub broadcasts contribution:confirmed", func(t *testing.T) {
+		handler, events, child := newSub(t, "")
+		if w := approve(handler, child.ID); w.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+		}
+		select {
+		case ev := <-events:
+			if ev.Type != "contribution:confirmed" {
+				t.Errorf("event type = %s, want contribution:confirmed", ev.Type)
+			}
+			data, _ := ev.Data.(map[string]string)
+			if data["contribution_id"] != child.ID || data["parent_id"] != child.ParentContributionID || data["project_id"] != "proj-1" {
+				t.Errorf("event data missing identifiers: %+v", ev.Data)
+			}
+		default:
+			t.Error("expected an SSE broadcast on approve-sub")
+		}
+	})
+
+	t.Run("assigned sub broadcasts contribution:assigned", func(t *testing.T) {
+		handler, events, child := newSub(t, "contributor-1")
+		if w := approve(handler, child.ID); w.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+		}
+		select {
+		case ev := <-events:
+			if ev.Type != "contribution:assigned" {
+				t.Errorf("event type = %s, want contribution:assigned", ev.Type)
+			}
+		default:
+			t.Error("expected an SSE broadcast on approve-sub")
+		}
+	})
+
+	t.Run("failed approve broadcasts nothing", func(t *testing.T) {
+		handler, events, _ := newSub(t, "")
+		// A non-existent id fails; no event should fire.
+		if w := approve(handler, "does-not-exist"); w.Code == http.StatusOK {
+			t.Fatalf("expected failure for unknown id, got 200")
+		}
+		select {
+		case ev := <-events:
+			t.Errorf("no SSE event expected on failed approve, got %s", ev.Type)
+		default:
+		}
+	})
+}

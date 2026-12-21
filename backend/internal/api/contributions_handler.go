@@ -1237,6 +1237,27 @@ func (h *ContributionsHandler) HandleApproveSub(w http.ResponseWriter, r *http.R
 		return
 	}
 	log.Printf("[Contributions] sub-contribution %s approved", id)
+	if h.broker != nil {
+		// Mirror the sibling status handlers (confirm/offer): broadcast an SSE
+		// event so the project-detail page refetches immediately instead of
+		// waiting on the slow any-sync contribution_updated tree event. The
+		// event type tracks the resulting status (confirmed, or assigned when
+		// the sub carries an assignee) so it joins the project-detail page's
+		// refreshEvents set. Carry the sub, its parent, and the project so the
+		// client can refresh the right place. See #910.
+		eventType := "contribution:confirmed"
+		if contrib.Status == contributions.ContribAssigned {
+			eventType = "contribution:assigned"
+		}
+		h.broker.Broadcast(SSEEvent{
+			Type: eventType,
+			Data: map[string]string{
+				"contribution_id": contrib.ID,
+				"parent_id":       contrib.ParentContributionID,
+				"project_id":      contrib.ProjectID,
+			},
+		})
+	}
 	writeJSON(w, http.StatusOK, contrib)
 }
 
