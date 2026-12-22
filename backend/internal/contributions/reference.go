@@ -127,28 +127,63 @@ func (s *Service) ReferencesForProject(ctx context.Context, spaceID, projectID s
 	return out, nil
 }
 
+// referencesForSpace returns id→"M.C.S" for every contribution in the space,
+// derived from all implementation plans. It is the single-pass form of
+// ReferencesForProject: the (expensive, CRDT-rebuilding) plan and contribution
+// sets are each read exactly once and references are grouped in memory, rather
+// than re-reading both once per distinct project. A plan's milestone and child
+// IDs resolve against the space-wide contribution set; since contribution IDs
+// are unique across the space, each contribution's derived reference is
+// identical to the per-project result (#923).
+func (s *Service) referencesForSpace(ctx context.Context, spaceID string) (map[string]string, error) {
+	plans, err := s.ListImplementationPlans(ctx, spaceID)
+	if err != nil {
+		return nil, err
+	}
+	contribs, err := s.ListContributions(ctx, spaceID)
+	if err != nil {
+		return nil, err
+	}
+	byID := make(map[string]*Contribution, len(contribs))
+	for _, c := range contribs {
+		byID[c.ID] = c
+	}
+	out := make(map[string]string, len(contribs))
+	for _, plan := range plans {
+		derivePlanReferences(plan, byID, out)
+	}
+	return out, nil
+}
+
 // StampReferences sets Reference on each contribution to its derived "M.C.S"
-// value. Contributions are grouped by project so each project's plans are read
-// once. Best-effort: a project whose references cannot be computed leaves its
-// contributions' Reference empty rather than failing the read. Call it on the
-// exact objects about to be serialized, after any amount-redaction copy.
+// value. References for the whole space are computed in a single pass (plans
+// and contributions each listed once) regardless of how many projects the
+// passed contributions span, so a multi-project list no longer re-lists the
+// full plan + contribution sets per project (#923). Best-effort: if the space
+// references cannot be computed the contributions' Reference is left empty
+// rather than failing the read. Call it on the exact objects about to be
+// serialized, after any amount-redaction copy.
 func (s *Service) StampReferences(ctx context.Context, spaceID string, contribs []*Contribution) {
-	byProject := map[string][]*Contribution{}
+	anyNonNil := false
+	for _, c := range contribs {
+		if c != nil {
+			anyNonNil = true
+			break
+		}
+	}
+	if !anyNonNil {
+		return
+	}
+	refs, err := s.referencesForSpace(ctx, spaceID)
+	if err != nil {
+		return
+	}
 	for _, c := range contribs {
 		if c == nil {
 			continue
 		}
-		byProject[c.ProjectID] = append(byProject[c.ProjectID], c)
-	}
-	for projectID, list := range byProject {
-		refs, err := s.ReferencesForProject(ctx, spaceID, projectID)
-		if err != nil {
-			continue
-		}
-		for _, c := range list {
-			if ref, ok := refs[c.ID]; ok {
-				c.Reference = ref
-			}
+		if ref, ok := refs[c.ID]; ok {
+			c.Reference = ref
 		}
 	}
 }
