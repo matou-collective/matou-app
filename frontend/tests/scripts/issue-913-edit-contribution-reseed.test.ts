@@ -114,4 +114,29 @@ describe('#913 Edit Contribution dialog re-seeds on contribution change', () => 
     expect(valueOf(wrapper, 'Objective 1')).toBe('Bravo objective one');
     wrapper.unmount();
   });
+
+  it('does NOT re-seed (discarding in-progress edits) on a same-id refresh', async () => {
+    const wrapper = mountEditing(A);
+
+    // The user types a new title into the open form.
+    const titleEl = wrapper.find('[data-label="Title *"]');
+    await titleEl.setValue('Alpha contribution (my unsaved edit)');
+    expect(valueOf(wrapper, 'Title *')).toBe('Alpha contribution (my unsaved edit)');
+
+    // An SSE-driven refresh re-points `contribution` to a FRESH object with the
+    // SAME id (and the original, server-side title). The watcher must not fire
+    // the re-seed, or the user's typed edit is silently discarded.
+    const refreshed = contrib({
+      id: 'contrib-A',
+      title: 'Alpha contribution',
+      description: 'Alpha description',
+      objectives: ['Alpha objective one'],
+      deliverables: ['Alpha deliverable'],
+    });
+    expect(refreshed).not.toBe(A); // genuinely a new object reference
+    await wrapper.setProps({ contribution: refreshed });
+
+    expect(valueOf(wrapper, 'Title *')).toBe('Alpha contribution (my unsaved edit)');
+    wrapper.unmount();
+  });
 });

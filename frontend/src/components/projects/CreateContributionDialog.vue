@@ -569,17 +569,32 @@ const isValid = computed(() => {
   return true;
 });
 
-// Single merged watcher. It fires on the dialog's open/closed transition AND,
-// while editing, whenever the bound contribution's identity changes — the
-// dialog is a single persistently-mounted instance reused across
-// contributions, and the sub-contribution "edit" path rebinds the
-// contribution without first cycling the open flag, so keying only on
-// `modelValue` left the form showing the previously-edited contribution (#913).
-// Create / sub-create seeding stays keyed on open alone: `contribution` is
-// null there, so the id term never triggers it.
+// Single merged watcher. It (re-)seeds the form on the dialog's open/closed
+// transition AND, while editing, whenever the bound contribution's IDENTITY
+// changes — the dialog is a single persistently-mounted instance reused across
+// contributions, so keying only on `modelValue` left the form showing a
+// previously-edited contribution when it was rebound without the open flag
+// cycling (#913).
+//
+// The watched source is keyed on the contribution's `id`, not the object
+// reference, and the handler bails when neither the open state nor the id
+// actually changed. That matters: the `contribution` prop is routinely
+// re-pointed to a FRESH object with the SAME id by SSE-driven refreshes while
+// the dialog is open. Re-seeding on those would silently discard a user's
+// typed-but-unsaved edits (and clear the change reason) mid-edit, so we must
+// not. Create / sub-create seeding stays keyed on open alone: `contribution`
+// is null there, so the id term never triggers it.
 watch(
   () => [props.modelValue, props.editing ? (props.contribution?.id ?? null) : null] as const,
-  ([open]) => {
+  (curr, prev) => {
+    const [open, id] = curr;
+    // `prev` is undefined on the immediate first run; treat that as "changed".
+    const prevOpen = prev?.[0];
+    const prevId = prev?.[1];
+    // No real change (e.g. the contribution object was replaced by a same-id
+    // refresh) — leave the form, and any in-progress edits, untouched.
+    if (open === prevOpen && id === prevId) return;
+
     if (open && props.parentContributionId && profilesStore.communityProfiles.length === 0) {
       void profilesStore.loadCommunityProfiles();
     }
