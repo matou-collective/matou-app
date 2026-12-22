@@ -15,21 +15,33 @@
         </div>
       </div>
       <div class="milestone-header-right">
-        <span v-if="hasBudget" class="budget-pill">
+        <span v-if="hasBudget" class="budget-pill" data-testid="milestone-budget">
           Budget: {{ formatCurrency(milestone.budget_allocation ?? 0) }}
           <q-tooltip>
             The budget allocated to this milestone at planning time. Set when creating or editing the milestone.
           </q-tooltip>
         </span>
         <span
-          v-if="hasBudget || actualCost > 0"
+          v-if="hasBudget || estimatedCost > 0"
+          class="budget-pill estimated-pill"
+          data-testid="milestone-estimated"
+        >
+          Estimated: {{ formatCurrency(estimatedCost) }}
+          <q-tooltip>
+            The running estimate for this milestone, summed from the budget of each non-archived contribution.
+            This is a projection, not recorded spend.
+          </q-tooltip>
+        </span>
+        <span
+          v-if="canViewAmounts && (hasBudget || estimatedCost > 0 || actualCost > 0)"
           class="budget-pill actual-pill"
           :class="{ 'over-budget': isOverBudget }"
+          data-testid="milestone-actual"
         >
           Actual: {{ formatCurrency(actualCost) }}
           <q-tooltip>
-            The running cost of this milestone, summed from the budget of each non-archived contribution.
-            For completed contributions this reflects the final agreed cost; for in-progress contributions it reflects the latest estimate.
+            The actual spend recorded so far, summed from the Actual Cost amounts contributors submit with
+            their evidence. Reads 0 until evidence has been submitted.
           </q-tooltip>
         </span>
         <span class="milestone-meta-count">{{ totalCount }} contributions</span>
@@ -125,6 +137,7 @@ import { ref, computed, watch } from 'vue';
 import { ChevronDown, CheckCircle, Lock, AlertCircle, AlertTriangle, Plus, GripVertical } from 'lucide-vue-next';
 import type { Milestone, Contribution } from 'src/types/projects';
 import { parseBudget, formatCurrency } from 'src/lib/milestoneBudget';
+import { useContributionBudgetAccess } from 'src/composables/useContributionBudgetAccess';
 import { sortSiblings } from 'src/lib/contributions/ordering';
 import { topLevelContributions } from 'src/lib/contributions/nesting';
 import ContributionCardCompact from './ContributionCardCompact.vue';
@@ -232,14 +245,29 @@ function formatDate(iso: string): string {
   return new Date(iso).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
 }
 
-const actualCost = computed(() =>
+// Bottom-up estimate: the sum of each non-archived contribution's free-text
+// budget estimate. This is a projection of what the milestone is expected to
+// cost — it is NOT recorded spend (#925).
+const estimatedCost = computed(() =>
   contributions.value.reduce((sum, c) => sum + parseBudget(c.budget), 0),
 );
+
+// Real spend so far: the backend aggregate (Service.recomputeMilestoneActualCost)
+// of the Actual Cost amounts contributors submit with their evidence. Never
+// falls back to the estimate sum — it reads 0 until evidence is submitted (#925).
+const actualCost = computed(() => props.milestone.actual_cost ?? 0);
+
+// The actual-spend aggregate is finance-sensitive on the same terms as the
+// underlying contribution amounts (#314): only callers who may see contribution
+// amounts (admins, the project's lead/steward) see the Actual pill and the
+// over-budget warning. The estimate pill mirrors the card's existing posture.
+const budgetAccess = useContributionBudgetAccess();
+const canViewAmounts = computed(() => budgetAccess.canSeeBudget({ project_id: props.projectId }));
 
 const hasBudget = computed(() => (props.milestone.budget_allocation ?? 0) > 0);
 
 const isOverBudget = computed(
-  () => hasBudget.value && actualCost.value > (props.milestone.budget_allocation ?? 0),
+  () => canViewAmounts.value && hasBudget.value && actualCost.value > (props.milestone.budget_allocation ?? 0),
 );
 </script>
 
