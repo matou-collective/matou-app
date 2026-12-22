@@ -8,6 +8,7 @@ import {
   searchContributions,
   sortContributions,
   applyContributionsView,
+  statusFilterApplies,
   resolveInitialViewMode,
 } from '../../src/lib/contributionsView';
 import type { Contribution } from '../../src/lib/api/contributions';
@@ -385,6 +386,35 @@ describe('applyContributionsView', () => {
     expect(r.map((c) => c.id)).toEqual(['to-me']);
   });
 
+  it('"Offered to me" ignores a non-"all" status (issue #922)', () => {
+    const list = [
+      make({ id: 'to-me', status: 'offered', offered_to: ME }),
+      make({ id: 'to-other', status: 'offered', offered_to: 'did:other' }),
+    ];
+    // A persisted status like "Assigned" must not zero out offered-to-me items:
+    // the status axis cannot represent the `offered` status, so it is skipped.
+    for (const status of [
+      'assigned',
+      'open',
+      'in_review',
+      'signed_off',
+      'rewarded',
+      'archived',
+      'overdue',
+    ] as const) {
+      const r = applyContributionsView(list, {
+        ownership: 'offered_to_me',
+        status,
+        type: 'all',
+        search: '',
+        sortField: 'created',
+        sortDirection: 'asc',
+        currentUserId: ME,
+      });
+      expect(r.map((c) => c.id), `status=${status}`).toEqual(['to-me']);
+    }
+  });
+
   it('passes viewerIsAdmin through to the ownership filter', () => {
     const list = [
       make({ id: 'other-offer', status: 'offered', offered_to: 'did:someone-else' }),
@@ -402,6 +432,14 @@ describe('applyContributionsView', () => {
     expect(
       applyContributionsView(list, { ...opts, viewerIsAdmin: true }).map((c) => c.id),
     ).toEqual(['other-offer']);
+  });
+});
+
+describe('statusFilterApplies', () => {
+  it('applies for "all" and "mine" but not "offered_to_me" (issue #922)', () => {
+    expect(statusFilterApplies('all')).toBe(true);
+    expect(statusFilterApplies('mine')).toBe(true);
+    expect(statusFilterApplies('offered_to_me')).toBe(false);
   });
 });
 

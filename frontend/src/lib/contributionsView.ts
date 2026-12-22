@@ -265,9 +265,24 @@ export interface ContributionsViewOptions {
 }
 
 /**
+ * The status axis is meaningful for a given ownership axis only when the two
+ * model overlapping statuses. "Offered to me" keeps exactly the `offered`
+ * lifecycle status, which no concrete status option matches, so ANDing any
+ * non-`all` status with it would silently zero out every result (issue #922).
+ * In that case the status filter is inapplicable and we treat it as `all`.
+ */
+export function statusFilterApplies(ownership: OwnershipFilter): boolean {
+  return ownership !== 'offered_to_me';
+}
+
+/**
  * Compose ownership filter → status filter → type filter → search → sort. The
  * ownership and status axes AND together (and with type/search), so e.g.
  * "Mine" + "Assigned" shows only the user's in-progress work (issue #809).
+ *
+ * Exception: "Offered to me" isolates the `offered` status, which the status
+ * axis cannot represent, so the status filter is skipped there rather than
+ * emptying the list (issue #922).
  */
 export function applyContributionsView(
   list: Contribution[],
@@ -276,7 +291,9 @@ export function applyContributionsView(
   let out = filterByOwnership(list, opts.ownership, opts.currentUserId, {
     viewerIsAdmin: opts.viewerIsAdmin ?? false,
   });
-  out = filterByStatus(out, opts.status);
+  if (statusFilterApplies(opts.ownership)) {
+    out = filterByStatus(out, opts.status);
+  }
   out = filterByType(out, opts.type);
   out = searchContributions(out, opts.search);
   out = sortContributions(out, opts.sortField, opts.sortDirection);
