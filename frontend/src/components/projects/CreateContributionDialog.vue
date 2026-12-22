@@ -569,14 +569,17 @@ const isValid = computed(() => {
   return true;
 });
 
-// Single merged watcher for modelValue:
-// - loads community profiles in sub-create mode if the store is empty
-// - seeds the form when opening in edit mode
-// - pre-fills the contributor picker when opening in sub-create mode
-// - resets form and changeReason on close
+// Single merged watcher. It fires on the dialog's open/closed transition AND,
+// while editing, whenever the bound contribution's identity changes — the
+// dialog is a single persistently-mounted instance reused across
+// contributions, and the sub-contribution "edit" path rebinds the
+// contribution without first cycling the open flag, so keying only on
+// `modelValue` left the form showing the previously-edited contribution (#913).
+// Create / sub-create seeding stays keyed on open alone: `contribution` is
+// null there, so the id term never triggers it.
 watch(
-  () => props.modelValue,
-  (open) => {
+  () => [props.modelValue, props.editing ? (props.contribution?.id ?? null) : null] as const,
+  ([open]) => {
     if (open && props.parentContributionId && profilesStore.communityProfiles.length === 0) {
       void profilesStore.loadCommunityProfiles();
     }
