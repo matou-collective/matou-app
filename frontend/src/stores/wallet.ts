@@ -9,7 +9,7 @@ import {
 } from 'src/lib/walletCredential';
 import { withLiveStanding } from 'src/lib/keri/communityStanding';
 import { syncCredentials } from 'src/lib/api/client';
-import { getMembershipSchemaSaid } from 'src/lib/clientConfig';
+import { getMembershipSchemaSaid, getCommitteeSchemaSaid } from 'src/lib/clientConfig';
 
 // --- Types ---
 
@@ -63,6 +63,13 @@ export const useWalletStore = defineStore('wallet', () => {
   const credentials = ref<WalletCredential[]>([]);
   const credentialsLoading = ref(false);
   const credentialsError = ref<string | null>(null);
+
+  // The committee schema SAID this community issues komiti credentials under
+  // (`schemas.committee.said`), '' until resolved or when the descriptor names
+  // none. The card/dialog/tooltip use it to keep the shared "IDSS Komiti
+  // Membership" schema title off a komiti credential that carries no committee
+  // slug of its own (#901).
+  const committeeSchemaSaid = ref('');
 
   // Token balances
   const govBalance = ref<TokenBalance>({
@@ -127,6 +134,15 @@ export const useWalletStore = defineStore('wallet', () => {
 
     credentialsLoading.value = true;
     credentialsError.value = null;
+
+    // Resolve the community's committee schema SAID so the card/dialog/tooltip
+    // can recognise a komiti credential (#901). Non-fatal: a missing descriptor
+    // leaves it '' and the wallet keeps every schema title it already showed.
+    try {
+      committeeSchemaSaid.value = await getCommitteeSchemaSaid();
+    } catch {
+      /* no descriptor — leave committeeSchemaSaid as it was */
+    }
 
     try {
       // The agent reads a credential's standing as it was when admitted; the
@@ -208,6 +224,7 @@ export const useWalletStore = defineStore('wallet', () => {
     credentials,
     credentialsLoading,
     credentialsError,
+    committeeSchemaSaid,
     govBalance,
     utilBalance,
     transactions,

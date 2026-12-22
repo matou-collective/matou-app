@@ -3,6 +3,8 @@ import {
   parseCredentialDisplay,
   titleCaseCommittee,
   credentialTitle,
+  legacyCredentialName,
+  NEUTRAL_CREDENTIAL_TITLE,
   pascalFromKebab,
   resolveLucideIcon,
   relativeLuminance,
@@ -49,7 +51,7 @@ describe('parseCredentialDisplay', () => {
 describe('titleCaseCommittee / credentialTitle', () => {
   it('title-cases committee slugs', () => {
     expect(titleCaseCommittee('finance')).toBe('Finance');
-    expect(titleCaseCommittee('finance-komiti')).toBe('Finance Komiti');
+    expect(titleCaseCommittee('founding-member')).toBe('Founding Member');
     expect(titleCaseCommittee('te_reo panel')).toBe('Te Reo Panel');
   });
 
@@ -59,6 +61,37 @@ describe('titleCaseCommittee / credentialTitle', () => {
     );
     expect(credentialTitle({ committee: 'finance-komiti' }, 'Legacy')).toBe('Finance Komiti');
     expect(credentialTitle({}, 'Legacy')).toBe('Legacy');
+  });
+});
+
+describe('legacyCredentialName — a shared committee schema title names no credential (#901)', () => {
+  // The three title-resolution cases a committee (komiti) credential takes.
+  it('shows display.name for a committee credential that carries one', () => {
+    const legacy = legacyCredentialName(true, 'IDSS Komiti Membership');
+    expect(credentialTitle({ display: { name: 'Finance' }, committee: 'finance' }, legacy)).toBe(
+      'Finance',
+    );
+  });
+
+  it('shows the title-cased committee when that is all the credential carries', () => {
+    const legacy = legacyCredentialName(true, 'IDSS Komiti Membership');
+    expect(credentialTitle({ committee: 'founding-member' }, legacy)).toBe('Founding Member');
+  });
+
+  it('shows the neutral label — never the shared schema title — when it carries neither', () => {
+    // A committee-schema credential with no display.name and no committee slug.
+    const legacy = legacyCredentialName(true, 'IDSS Komiti Membership');
+    expect(legacy).toBe(NEUTRAL_CREDENTIAL_TITLE);
+    expect(legacy).toBe('Credential');
+    expect(credentialTitle({}, legacy)).toBe('Credential');
+    expect(credentialTitle({}, legacy)).not.toBe('IDSS Komiti Membership');
+  });
+
+  it('keeps a non-committee (membership) schema title, which names one kind', () => {
+    expect(legacyCredentialName(false, 'Mātou Membership')).toBe('Mātou Membership');
+    // Falls through to the neutral only when the membership fallback is blank.
+    expect(legacyCredentialName(false, '')).toBe('Credential');
+    expect(legacyCredentialName(false, '', 'Membership')).toBe('Membership');
   });
 });
 

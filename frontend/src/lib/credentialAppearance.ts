@@ -60,13 +60,43 @@ export function parseCredentialDisplay(raw: unknown): CredentialDisplay | undefi
   return display;
 }
 
-/** Title-case a raw committee slug (e.g. `finance-komiti` → `Finance Komiti`). */
+/** Title-case a raw committee slug (e.g. `te-reo-panel` → `Te Reo Panel`). */
 export function titleCaseCommittee(committee: string): string {
   return committee
     .split(/[\s_-]+/)
     .filter(Boolean)
     .map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
     .join(' ');
+}
+
+/**
+ * The neutral name a credential wears when it carries neither an IDSS
+ * `display.name` nor a `committee` slug AND its schema title must not be shown.
+ * A schema title names the SCHEMA, not the credential: every komiti credential a
+ * community defines on the IDSS IdP path (Finance, Founding Member,
+ * Administrator) is issued under the one committee schema titled "IDSS Komiti
+ * Membership", so that title names none of them (#901, idss #2729).
+ */
+export const NEUTRAL_CREDENTIAL_TITLE = 'Credential';
+
+/**
+ * The legacy fallback name passed to {@link credentialTitle} — the name shown
+ * when the credential carries no `display.name` and no `committee` slug.
+ *
+ * A committee-schema credential NEVER falls back to its schema title (which is
+ * shared by every komiti credential, so it names none of them, #901); it uses
+ * `neutral` instead. A non-committee (membership-kind) schema names exactly one
+ * credential kind, so its title stands, then `neutral`. Shared by the wallet
+ * card, the wallet detail dialog, the graph tooltip and the sign-in approve
+ * card so none of them leaks a shared schema title.
+ */
+export function legacyCredentialName(
+  isCommitteeSchema: boolean,
+  nonCommitteeFallback: string,
+  neutral: string = NEUTRAL_CREDENTIAL_TITLE,
+): string {
+  if (isCommitteeSchema) return neutral;
+  return nonCommitteeFallback || neutral;
 }
 
 /**
