@@ -476,8 +476,13 @@ func (h *SpacesHandler) HandleCreateCommunity(w http.ResponseWriter, r *http.Req
 	// re-seeding would duplicate the type def and admin profile (issue #539).
 	if req.AdminAID != "" && !communityReused {
 		communityObjects, seedErr := h.seedSpace(ctx, communitySpaces.CommunitySpaceID, types.SharedProfileType(), map[string]interface{}{
-			"aid":          req.AdminAID,
-			"displayName":  req.AdminName,
+			"aid":         req.AdminAID,
+			"displayName": req.AdminName,
+			// The founder is an approved member — seed the SharedProfile's
+			// required `status` so the profile is schema-complete and a later
+			// full-replace write (e.g. the name backfill, #903) is not rejected
+			// for a missing required field.
+			"status":       "approved",
 			"bio":          "",
 			"publicEmail":  req.AdminEmail,
 			"avatar":       req.AdminAvatar,
