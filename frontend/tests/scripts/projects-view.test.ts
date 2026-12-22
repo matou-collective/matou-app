@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   filterMyProjects,
   filterAllProjects,
+  countHiddenArchived,
   sortByCreatedDesc,
 } from '../../src/lib/projectsView';
 import type { Project } from '../../src/lib/api/projects';
@@ -51,9 +52,9 @@ describe('filterMyProjects', () => {
 });
 
 describe('filterAllProjects', () => {
-  it('"all" hides completed but keeps every other status (including archived)', () => {
+  it('"all" hides both completed and archived, keeping every other status', () => {
     const r = filterAllProjects(list, 'all');
-    expect(r.map((p) => p.id)).toEqual(['created', 'active', 'pending', 'archived']);
+    expect(r.map((p) => p.id)).toEqual(['created', 'active', 'pending']);
   });
 
   it('"completed" reveals completed projects', () => {
@@ -65,6 +66,29 @@ describe('filterAllProjects', () => {
     expect(filterAllProjects(list, 'active').map((p) => p.id)).toEqual(['active']);
     expect(filterAllProjects(list, 'created').map((p) => p.id)).toEqual(['created']);
     expect(filterAllProjects(list, 'archived').map((p) => p.id)).toEqual(['archived']);
+  });
+});
+
+describe('countHiddenArchived', () => {
+  it('counts archived projects in the full set', () => {
+    expect(countHiddenArchived(list)).toBe(1);
+  });
+
+  it('counts every archived project', () => {
+    const many: Project[] = [
+      make({ id: 'a', status: 'archived' }),
+      make({ id: 'b', status: 'archived' }),
+      make({ id: 'c', status: 'active' }),
+    ];
+    expect(countHiddenArchived(many)).toBe(2);
+  });
+
+  it('returns 0 when no projects are archived', () => {
+    const none: Project[] = [
+      make({ id: 'a', status: 'active' }),
+      make({ id: 'b', status: 'completed' }),
+    ];
+    expect(countHiddenArchived(none)).toBe(0);
   });
 });
 

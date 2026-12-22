@@ -11,7 +11,7 @@
  * itself, so the rest of the `includeCESR` export is noise to it.
  */
 
-import { credentialTitle, titleCaseCommittee } from 'src/lib/credentialAppearance';
+import { credentialTitle, legacyCredentialName, titleCaseCommittee } from 'src/lib/credentialAppearance';
 import { STEWARD_ROLE } from 'src/lib/spaces/steward';
 import {
   credentialCardServiceName,
@@ -40,6 +40,14 @@ export interface HeldCredential {
       role?: string;
       /** The issuance timestamp (ISO-8601). */
       dt?: string;
+      /**
+       * The member's full name, as the IDSS operator app writes it onto the
+       * Membership credential at founding (idss `identityLegs.ts`). Used to seed
+       * the founder's SharedProfile `displayName` (#903).
+       */
+      name?: string;
+      /** The member's email, written beside `name` on the Membership credential. */
+      email?: string;
       /**
        * The definition slug a committee-schema credential carries (e.g.
        * `administrator`, `finance`). It is what tells one credential of the
@@ -171,6 +179,26 @@ export function credentialSlug(cred: HeldCredential): string {
   return typeof slug === 'string' ? slug.trim() : '';
 }
 
+/** The member's own name and email as their Membership credential carries them. */
+export interface CredentialIdentity {
+  /** The member's full name (`sad.a.name`); blank when the credential has none. */
+  name: string;
+  /** The member's email (`sad.a.email`); blank when the credential has none. */
+  email: string;
+}
+
+/**
+ * Read the member's name and email from a Membership credential's attribute
+ * block (`sad.a.name`/`sad.a.email`) — what the IDSS operator app writes at
+ * founding. Both are trimmed; a missing or non-string field reads as blank. A
+ * nullish credential reads as blank on both (#903).
+ */
+export function credentialIdentity(cred?: HeldCredential | null): CredentialIdentity {
+  const a = cred?.sad?.a;
+  const str = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
+  return { name: str(a?.name), email: str(a?.email) };
+}
+
 /**
  * Whether this credential reads as revoked, from the standing it carries. The
  * agent's record is as old as the day the credential was admitted; a sign-in
@@ -260,8 +288,14 @@ export function credentialCard(
   community = '',
 ): CredentialCardModel {
   const credential = toWalletCredential(asRecord(cred));
-  const kindLabel = kindLabelFor(schemaKinds[credential.schemaSaid] ?? '');
-  const name = credentialTitle(credential, credential.schemaTitle || kindLabel);
+  const kindKey = schemaKinds[credential.schemaSaid] ?? '';
+  const kindLabel = kindLabelFor(kindKey);
+  // A committee schema is shared by every komiti credential, so its title names
+  // none of them (#901) — fall back to the kind label, never that title.
+  const name = credentialTitle(
+    credential,
+    legacyCredentialName(kindKey === 'committee', credential.schemaTitle, kindLabel),
+  );
   const issuedOn = formatIssueDate(credential.issuedAt);
   const role = credential.role.trim();
   return {

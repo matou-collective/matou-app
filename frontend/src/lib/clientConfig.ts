@@ -19,6 +19,7 @@ import {
   UnsupportedDescriptorVersionError,
   schemaOobis as descriptorSchemaOobis,
   membershipSchemaSaid as descriptorMembershipSchemaSaid,
+  committeeSchemaSaid as descriptorCommitteeSchemaSaid,
   membershipSchemaOobi as descriptorMembershipSchemaOobi,
   signinUrl as descriptorSigninUrl,
   recordedSpaces as descriptorRecordedSpaces,
@@ -382,6 +383,17 @@ export async function getSchemaOobi(kind: string): Promise<string | undefined> {
 export async function getMembershipSchemaSaid(): Promise<string> {
   const config = await fetchClientConfig();
   return descriptorMembershipSchemaSaid(parseDescriptor(config));
+}
+
+/**
+ * The committee schema SAID this community issues its komiti credentials under
+ * (`schemas.committee.said`), or `''` when the descriptor names none. The wallet
+ * uses it to recognise a komiti credential and keep its shared schema title
+ * ("IDSS Komiti Membership") off the card (#901).
+ */
+export async function getCommitteeSchemaSaid(): Promise<string> {
+  const config = await fetchClientConfig();
+  return descriptorCommitteeSchemaSaid(parseDescriptor(config));
 }
 
 /**

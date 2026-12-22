@@ -498,6 +498,19 @@ describe('credentialCard', () => {
     expect(credentialCard(titled, { [MEMBERSHIP]: 'membership' }, 'Home').name).toBe('Mātou Membership');
   });
 
+  // A committee schema is shared by every komiti credential, so its title names
+  // none of them (#901). A komiti credential carrying no slug of its own falls
+  // back to the neutral kind label, never the shared schema title.
+  it('never names a committee credential by its shared schema title', () => {
+    const titledCommittee: HeldCredential = {
+      sad: { d: 'ENoSlug', s: COMMITTEE, i: 'EIssuer', a: { i: HOLDER, dt: '2026-09-01T00:00:00Z' } },
+      schema: { title: 'IDSS Komiti Membership' },
+    };
+    const name = credentialCard(titledCommittee, { [COMMITTEE]: 'committee' }, 'Home').name;
+    expect(name).toBe('Committee');
+    expect(name).not.toBe('IDSS Komiti Membership');
+  });
+
   it('marks a revoked credential', () => {
     const revoked: HeldCredential = { ...membershipCred, status: { s: '1', et: 'rev' } };
     const card = credentialCard(revoked, {}, 'Home');

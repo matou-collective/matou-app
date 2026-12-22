@@ -149,7 +149,10 @@ import {
   ENDORSEMENT_SCHEMA_SAID,
   EVENT_ATTENDANCE_SCHEMA_SAID,
 } from 'src/composables/useAdminActions';
-import { credentialTitle as resolveCredentialTitle } from 'src/lib/credentialAppearance';
+import {
+  credentialTitle as resolveCredentialTitle,
+  legacyCredentialName,
+} from 'src/lib/credentialAppearance';
 import CredentialMark from './CredentialMark.vue';
 
 const props = defineProps<{
@@ -195,11 +198,23 @@ const isEndorsement = computed(() => props.credential.schemaSaid === ENDORSEMENT
 const isEventAttendance = computed(() => props.credential.schemaSaid === EVENT_ATTENDANCE_SCHEMA_SAID);
 const isMembership = computed(() => !isEndorsement.value && !isEventAttendance.value);
 
+// A komiti credential is issued under the community's shared committee schema,
+// whose title ("IDSS Komiti Membership") names none of them (#901).
+const isCommitteeSchema = computed(
+  () =>
+    !!walletStore.committeeSchemaSaid &&
+    props.credential.schemaSaid === walletStore.committeeSchemaSaid,
+);
+
 const title = computed(() => {
   let legacy: string;
   if (isEndorsement.value) legacy = 'Membership Endorsement';
   else if (isEventAttendance.value) legacy = props.credential.eventName || 'Event Attendance';
-  else legacy = props.credential.schemaTitle || props.credential.role || 'Credential';
+  else
+    legacy = legacyCredentialName(
+      isCommitteeSchema.value,
+      props.credential.schemaTitle || props.credential.role,
+    );
   return resolveCredentialTitle(props.credential, legacy);
 });
 

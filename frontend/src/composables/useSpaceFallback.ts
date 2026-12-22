@@ -19,7 +19,7 @@ import { getCommunityDescriptor } from 'src/lib/clientConfig';
 import { useKERIClient } from 'src/lib/keri/client';
 import { useIdentityStore } from 'src/stores/identity';
 import { getSigner } from 'src/lib/signin/signer';
-import type { HeldCredential } from 'src/lib/signin/credential';
+import { credentialIdentity, type HeldCredential } from 'src/lib/signin/credential';
 import { type CommunityDescriptor, type RecordedSpaces } from 'src/lib/descriptor';
 import { findStewardCredential } from 'src/lib/spaces/steward';
 import {
@@ -28,8 +28,10 @@ import {
   type SpacesPostBody,
 } from 'src/lib/spaces/door';
 import {
+  communitySpacesRequestBody,
   decideFallbackPosture,
   runSpaceFallback,
+  type AdminProfile,
   type SpaceFallbackDeps,
   type SpaceFallbackResult,
 } from 'src/lib/spaces/fallback';
@@ -74,20 +76,18 @@ function defaultDeps(): SpaceFallbackControllerDeps {
 
   const aid = (): string => identity.aidPrefix ?? '';
 
-  const createSpaces = async (): Promise<RecordedSpaces> => {
+  const createSpaces = async (admin: AdminProfile): Promise<RecordedSpaces> => {
     // The same shared package founding runs, reached over the backend
     // (POST /api/v1/spaces/community derives keys from the stored mnemonic and
     // calls communityspace.CreateCommunitySpaces). The community identity
-    // already exists; this adds only the content layer.
+    // already exists; this adds only the content layer. `admin` carries the
+    // founder's name/email (from their Membership credential) so the backend
+    // seeds a named SharedProfile rather than a blank "Unknown" one (#903).
     const descriptor = await getCommunityDescriptor();
     const res = await fetch(`${BACKEND_URL}/api/v1/spaces/community`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        orgAid: descriptor.community?.aid ?? '',
-        orgName: descriptor.community?.name ?? '',
-        adminAid: aid(),
-      }),
+      body: JSON.stringify(communitySpacesRequestBody(descriptor, aid(), admin)),
       signal: AbortSignal.timeout(60000),
     });
     if (!res.ok) throw new Error(`space creation failed: ${res.status}`);
@@ -173,8 +173,16 @@ export function useSpaceFallback(deps: SpaceFallbackControllerDeps = defaultDeps
     });
     if (!cred?.sad?.d) return { action: 'none', reason: 'not-steward' };
 
+    // The founder's name/email live on the steward (Membership) credential the
+    // operator app wrote at founding; carry them into creation so the seeded
+    // SharedProfile is named rather than "Unknown" (#903).
     const result = await runSpaceFallback(
-      { apiUrl: descriptor.api_url ?? '', aid: deps.holderAid(), credentialSaid: cred.sad.d },
+      {
+        apiUrl: descriptor.api_url ?? '',
+        aid: deps.holderAid(),
+        credentialSaid: cred.sad.d,
+        admin: credentialIdentity(cred),
+      },
       deps.fallback,
     );
     return { action: 'fallback', result };

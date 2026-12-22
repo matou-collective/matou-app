@@ -35,7 +35,7 @@
           {{ unread > 99 ? '99+' : unread }}
         </span>
         <ContributionStatusBadge :status="liveContribution.status" />
-        <UserAvatar v-if="assignedAid" :aid="assignedAid" :name="assignedName ?? undefined" :size="28" />
+        <UserAvatar v-if="showAssignee" :aid="assignedAid!" :name="assignedName ?? undefined" :size="28" />
       </div>
     </div>
 
@@ -136,7 +136,7 @@ import { useProjectsStore } from 'stores/projects';
 import { useContributionsStore } from 'stores/contributions';
 import { useCommentScope } from 'src/composables/useCommentScope';
 import { useContributionBudgetAccess } from 'src/composables/useContributionBudgetAccess';
-import { isContributionOverdue } from 'src/lib/contributionStatus';
+import { isContributionOverdue, showsAssigneeAvatar } from 'src/lib/contributionStatus';
 import UserAvatar from 'src/components/profiles/UserAvatar.vue';
 
 defineOptions({ name: 'ContributionCardCompact' });
@@ -206,6 +206,11 @@ const assignedName = computed(() => {
     ?? props.contribution.assigned_contributor_name
     ?? assignedAid.value.slice(0, 12) + '...';
 });
+// Only show the assignee avatar once the contribution is actually assigned —
+// not merely confirmed/shared/offered with an inherited assignee id (#907).
+const showAssignee = computed(() =>
+  !!assignedAid.value && showsAssigneeAvatar(liveContribution.value.status),
+);
 const isLead = computed(() =>
   ['community_admin', 'project_lead'].includes(props.userRole ?? ''),
 );

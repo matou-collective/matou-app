@@ -80,6 +80,7 @@
 import { computed } from 'vue';
 import { useTypesStore } from 'stores/types';
 import { getFileUrl, type FieldDef } from 'src/lib/api/client';
+import { formatRelativeWeeks } from 'src/lib/formatDate';
 
 const props = withDefaults(defineProps<{
   typeName: string;
@@ -138,18 +139,7 @@ function getInitials(): string {
 }
 
 function formatRelativeDate(dateStr: string): string {
-  if (!dateStr) return '';
-  const date = new Date(dateStr);
-  const now = new Date();
-  const diffMs = now.getTime() - date.getTime();
-  const diffDays = Math.floor(diffMs / (1000 * 60 * 60 * 24));
-
-  if (diffDays === 0) return 'Today';
-  if (diffDays === 1) return 'Yesterday';
-  if (diffDays < 7) return `${diffDays} days ago`;
-  if (diffDays < 30) return `${Math.floor(diffDays / 7)} weeks ago`;
-  if (diffDays < 365) return date.toLocaleDateString(undefined, { month: 'short', year: 'numeric' });
-  return date.toLocaleDateString(undefined, { month: 'short', year: 'numeric' });
+  return formatRelativeWeeks(dateStr, { capitalize: true });
 }
 </script>
 

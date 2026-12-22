@@ -145,7 +145,7 @@
             <q-icon :name="credentialIconName(cred)" size="22px" />
           </div>
           <div class="edge-tooltip">
-            <span class="tooltip-name">{{ cred.schemaTitle || cred.role || 'Credential' }}</span>
+            <span class="tooltip-name">{{ credentialTitle(cred) }}</span>
             <span class="tooltip-aid">{{ cred.said }}</span>
           </div>
         </div>
@@ -180,7 +180,10 @@ import { useProfilesStore } from 'stores/profiles';
 import { useIdentityStore } from 'stores/identity';
 import { useAppStore } from 'stores/app';
 import { getFileUrl } from 'src/lib/api/client';
-import { credentialTitle as resolveCredentialTitle } from 'src/lib/credentialAppearance';
+import {
+  credentialTitle as resolveCredentialTitle,
+  legacyCredentialName,
+} from 'src/lib/credentialAppearance';
 import {
   credentialCardServiceName as credentialServiceName,
   credentialStatusLabel as statusLabel,
@@ -308,8 +311,17 @@ function credentialTitle(cred: WalletCredential): string {
   let legacy: string;
   if (cred.schemaSaid === ENDORSEMENT_SCHEMA_SAID) legacy = 'Membership Endorsement';
   else if (cred.schemaSaid === EVENT_ATTENDANCE_SCHEMA_SAID) legacy = cred.eventName || 'Event Attendance';
-  else legacy = cred.schemaTitle || cred.role || 'Credential';
+  else legacy = legacyCredentialName(isCommitteeSchema(cred), cred.schemaTitle || cred.role);
   return resolveCredentialTitle(cred, legacy);
+}
+
+// A komiti credential is issued under the community's shared committee schema,
+// whose title ("IDSS Komiti Membership") names none of them (#901). Such a
+// credential normally carries a `committee` slug the resolver shows; this
+// catches one that somehow carries none so its name never falls back to the
+// shared schema title.
+function isCommitteeSchema(cred: WalletCredential): boolean {
+  return !!walletStore.committeeSchemaSaid && cred.schemaSaid === walletStore.committeeSchemaSaid;
 }
 
 function credentialSubtitle(cred: WalletCredential): string {

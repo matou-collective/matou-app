@@ -128,6 +128,7 @@ import { useProfilesStore } from 'stores/profiles';
 import { useContributionsStore } from 'stores/contributions';
 import MemberPicker, { type MemberOption } from 'src/components/common/MemberPicker.vue';
 import UserAvatar from 'src/components/profiles/UserAvatar.vue';
+import { TERMINAL_CONTRIBUTION_STATUSES } from 'src/lib/contributionStatus';
 import type { Contribution } from 'src/types/projects';
 
 interface Props {
@@ -175,12 +176,10 @@ const recipientName = computed(() => {
     ?? aid.slice(0, 12) + '...';
 });
 
-const TERMINAL_STATUSES = ['changed', 'needs_review', 'incomplete', 'approved', 'signed_off', 'rewarded', 'declined', 'archived'];
-
 const state = computed<'unassigned' | 'offered' | 'assigned' | 'readonly' | 'hidden'>(() => {
   const s = props.contribution.status;
   if (s === 'created') return 'hidden';
-  if (TERMINAL_STATUSES.includes(s)) {
+  if (TERMINAL_CONTRIBUTION_STATUSES.has(s)) {
     return assignedAid.value || props.contribution.assigned_contributor_name ? 'readonly' : 'hidden';
   }
   if (s === 'offered') return 'offered';
