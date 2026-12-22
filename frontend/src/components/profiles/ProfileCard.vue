@@ -52,6 +52,7 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import { getFileUrl } from 'src/lib/api/client';
+import { formatRelativeWeeks } from 'src/lib/formatDate';
 import UserAvatar from 'src/components/profiles/UserAvatar.vue';
 
 const props = defineProps<{
@@ -81,9 +82,9 @@ const role = computed(() => (props.communityProfile?.role as string) || '');
 const memberSince = computed(() => (props.communityProfile?.memberSince as string) || '');
 
 const dateLabel = computed(() => {
-  if (memberSince.value) return formatDate(memberSince.value, 'Joined');
+  if (memberSince.value) return formatRelativeWeeks(memberSince.value, { verb: 'Joined' });
   const createdAt = props.profile?.createdAt as string;
-  if (createdAt) return formatDate(createdAt, 'Applied');
+  if (createdAt) return formatRelativeWeeks(createdAt, { verb: 'Applied' });
   return '';
 });
 
@@ -99,19 +100,6 @@ function isAdminEndorsement(e: Record<string, unknown>): boolean {
 const hasCredential = computed(() => !!(props.communityProfile?.credential));
 
 const hasAttendance = computed(() => !!(props.profile?.attendanceRecord));
-
-
-function formatDate(dateStr: string, verb: string): string {
-  if (!dateStr) return '';
-  const date = new Date(dateStr);
-  const now = new Date();
-  const diffDays = Math.floor((now.getTime() - date.getTime()) / (1000 * 60 * 60 * 24));
-  if (diffDays === 0) return `${verb} today`;
-  if (diffDays === 1) return `${verb} yesterday`;
-  if (diffDays < 7) return `${verb} ${diffDays} days ago`;
-  if (diffDays < 30) return `${verb} ${Math.floor(diffDays / 7)} weeks ago`;
-  return `${verb} ${date.toLocaleDateString(undefined, { month: 'short', year: 'numeric' })}`;
-}
 </script>
 
 <style scoped>
