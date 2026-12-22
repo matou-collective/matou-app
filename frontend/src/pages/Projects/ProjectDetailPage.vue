@@ -1119,21 +1119,32 @@ async function onContributionSave(payload: Record<string, unknown>) {
     milestone_id?: string;
   } & UpdateContributionRequest;
   const req = rest as UpdateContributionRequest;
+  // Capture the contribution this save is for. The save awaits several network
+  // round-trips (update, optional move, refresh); meanwhile the user may open
+  // the edit dialog for a *different* contribution (or reopen this one). The
+  // post-save close/reset must only fire if the form is still editing the same
+  // contribution we started saving — otherwise it would close an unrelated edit
+  // and discard the user's unsaved work (#914).
+  const savedId = editingContribution.value.id;
   const targetMilestoneId =
     typeof milestone_id === 'string' && milestone_id !== editingContribution.value.milestone_id
       ? milestone_id
       : undefined;
   try {
-    await contributionsStore.update(editingContribution.value.id, req);
+    await contributionsStore.update(savedId, req);
     if (targetMilestoneId) {
-      await contributionsStore.move(editingContribution.value.id, targetMilestoneId);
+      await contributionsStore.move(savedId, targetMilestoneId);
     }
     // Refresh the plan AND the flat project-contributions list (+ any open
     // detail dialog) so the edit shows immediately — the plan alone does not
     // hydrate sub-contributions, so the sub-list would stay stale (#751).
     await refreshPlanAndContributions();
-    showContribForm.value = false;
-    editingContribution.value = null;
+    // Only close/reset the form if it is still editing the contribution whose
+    // save just completed — never a second edit the user opened meanwhile (#914).
+    if (editingContribution.value?.id === savedId) {
+      showContribForm.value = false;
+      editingContribution.value = null;
+    }
     $q.notify({ type: 'positive', message: 'Contribution updated!' });
   } catch (e) {
     $q.notify({ type: 'negative', message: e instanceof Error ? e.message : 'Failed to update contribution' });
