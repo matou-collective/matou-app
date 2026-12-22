@@ -119,7 +119,14 @@ async function openSubEdit(page: Page, subTitle: string) {
   const dialog = page.locator('.q-dialog');
   const subItem = dialog.locator('.sub-item').filter({ hasText: subTitle });
   await expect(subItem.first()).toBeVisible({ timeout: 15_000 });
-  await subItem.first().locator('button').filter({ has: page.locator('.q-icon') }).last().click();
+  // Click the Edit pencil specifically (icon="edit" → material-icons ligature
+  // "edit"), NOT the sibling "Promote" button (icon="upgrade") in the same row.
+  await subItem
+    .first()
+    .locator('button')
+    .filter({ has: page.locator('.q-icon', { hasText: /^edit$/ }) })
+    .first()
+    .click();
   const editForm = page.locator('.q-dialog').filter({ hasText: 'Edit Contribution' });
   await expect(editForm).toBeVisible({ timeout: 10_000 });
   return editForm;
