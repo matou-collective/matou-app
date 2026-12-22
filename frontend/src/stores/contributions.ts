@@ -326,6 +326,14 @@ export const useContributionsStore = defineStore('contributions', () => {
     try {
       const updated = await apiApproveSub(id);
       _patch(updated);
+      // The sub-contribution status badge renders from the projects store's
+      // flat project-contributions list (compact milestone cards and the detail
+      // dialog's sub-list), not this store's `contributions`. Patch that
+      // collection with the authoritative response so the badge flips to
+      // confirmed/assigned at once, instead of waiting on the refetch (which can
+      // race a not-yet-consistent peer read) or the slow p2p event. See #910.
+      const { useProjectsStore } = await import('stores/projects');
+      useProjectsStore().patchContribution(updated);
       return updated;
     } catch (e) {
       error.value = e instanceof Error ? e.message : 'Approve sub-contribution failed';

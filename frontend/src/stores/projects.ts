@@ -306,6 +306,25 @@ export const useProjectsStore = defineStore('projects', () => {
     }
   }
 
+  // Optimistically patch a single contribution in the flat project-contributions
+  // list (the collection the milestone compact cards and the detail dialog's
+  // sub-list render from). Used by status actions whose authoritative response
+  // we already hold, so the UI flips at once instead of waiting on a refetch
+  // that can race a not-yet-consistent peer read. See #910.
+  function patchContribution(updated: Contribution) {
+    const projectId = updated.project_id;
+    const list = projectId ? projectContributions.value[projectId] : undefined;
+    if (!list) return;
+    const idx = list.findIndex((c) => c.id === updated.id);
+    if (idx < 0) return;
+    const next = [...list];
+    next[idx] = { ...next[idx]!, ...updated };
+    projectContributions.value = {
+      ...projectContributions.value,
+      [projectId!]: next,
+    };
+  }
+
   const commentsByProject = ref<Record<string, ProjectComment[]>>({});
 
   async function fetchComments(projectId: string) {
@@ -364,6 +383,7 @@ export const useProjectsStore = defineStore('projects', () => {
     activeProjects,
     implementationPlans,
     projectContributions,
+    patchContribution,
     fetchProjects,
     fetchProject,
     create,

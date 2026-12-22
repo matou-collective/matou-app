@@ -34,7 +34,7 @@
         <span v-if="unread > 0" class="compact-unread-badge" :title="`${unread} unread comment${unread !== 1 ? 's' : ''}`">
           {{ unread > 99 ? '99+' : unread }}
         </span>
-        <ContributionStatusBadge :status="contribution.status" />
+        <ContributionStatusBadge :status="liveContribution.status" />
         <UserAvatar v-if="showAssignee" :aid="assignedAid!" :name="assignedName ?? undefined" :size="28" />
       </div>
     </div>
