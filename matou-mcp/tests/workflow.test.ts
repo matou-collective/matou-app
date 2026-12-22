@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import { submitForReview, saveEvidenceDraft, editContribution, registerWorkflowTools } from "../src/tools/workflow.js";
+import { submitForReview, saveEvidenceDraft, editContribution, acceptOffer, registerWorkflowTools } from "../src/tools/workflow.js";
 import { MatouClient, MatouApiError } from "../src/backend.js";
 import { MemberDirectory } from "../src/members.js";
 
@@ -93,6 +93,29 @@ describe("saveEvidenceDraft", () => {
     expect(retryBody.actual_cost).toBe(1950);
     expect(retryBody.completion_notes).toMatch(/24.375 hrs @ \$80.00\/hr = \$1950/);
     expect(result._note).toMatch(/fractional hours/);
+  });
+});
+
+describe("acceptOffer", () => {
+  it("POSTs an empty body to the accept-offer endpoint with the acting-identity header", async () => {
+    const { ctx, calls } = ctxSeq([
+      { ok: true, status: 200, body: '{"id":"ctr_1","status":"assigned","assigned_contributor_id":"EBEN"}' },
+    ]);
+    const result = (await acceptOffer(ctx, { contribution_id: "ctr_1" })) as Record<string, unknown>;
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe("http://x/api/v1/contributions/ctr_1/accept-offer");
+    expect(calls[0].init.method).toBe("POST");
+    expect(calls[0].init.headers["X-User-AID"]).toBe("EBEN");
+    expect(JSON.parse(calls[0].init.body)).toEqual({});
+    expect(result.status).toBe("assigned");
+    expect(result.assigned_contributor_id).toBe("EBEN");
+  });
+
+  it("surfaces a wrong-recipient error from the backend", async () => {
+    const { ctx } = ctxSeq([
+      { ok: false, status: 400, body: '{"error":"contribution is offered to X, not Y"}' },
+    ]);
+    await expect(acceptOffer(ctx, { contribution_id: "ctr_1" })).rejects.toThrow(/offered to X, not Y/);
   });
 });
 
@@ -195,5 +218,15 @@ describe("edit_contribution registration", () => {
     const { server, tools } = fakeServer();
     registerWorkflowTools(server as any, regCtx(true) as any);
     expect(tools).not.toContain("save_evidence_draft");
+  });
+  it("exposes accept_offer as a mutating tool", () => {
+    const { server, tools } = fakeServer();
+    registerWorkflowTools(server as any, regCtx(false) as any);
+    expect(tools).toContain("accept_offer");
+  });
+  it("hides accept_offer when readonly", () => {
+    const { server, tools } = fakeServer();
+    registerWorkflowTools(server as any, regCtx(true) as any);
+    expect(tools).not.toContain("accept_offer");
   });
 });
