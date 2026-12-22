@@ -93,7 +93,11 @@
         </button>
       </div>
 
-      <div class="filter-group">
+      <div
+        class="filter-group"
+        :class="{ 'filter-group--inapplicable': !statusAxisEnabled }"
+        :title="statusAxisEnabled ? undefined : 'Status does not apply to “Offered to me”'"
+      >
         <button
           v-for="f in statusFilters"
           :key="f.value"
@@ -178,6 +182,7 @@ import { useIdentityStore } from 'stores/identity';
 import type { Contribution, CreateContributionRequest } from 'src/lib/api/contributions';
 import {
   applyContributionsView,
+  statusFilterApplies,
   resolveInitialViewMode,
   OWNERSHIP_FILTERS,
   STATUS_FILTERS,
@@ -249,6 +254,10 @@ watch(activeStatusFilter, (v) => {
 
 const ownershipFilters = OWNERSHIP_FILTERS;
 const statusFilters = STATUS_FILTERS;
+// "Offered to me" isolates the `offered` status, which the status axis cannot
+// represent, so the status pills do not apply there (issue #922). Grey them
+// out to make the inapplicability obvious rather than silently ignored.
+const statusAxisEnabled = computed(() => statusFilterApplies(activeOwnershipFilter.value));
 const typeFilters = TYPE_FILTERS;
 const sortFields = SORT_FIELDS;
 
@@ -397,6 +406,14 @@ async function handleCreateSubmit(form: CreateContributionRequest) {
     border-color: var(--matou-primary);
     color: var(--matou-primary);
   }
+}
+
+/* "Offered to me" isolates the `offered` status, which the status axis cannot
+   represent, so the status pills do not apply there (issue #922). Grey the row
+   to make the inapplicability obvious; the pills stay clickable so the chosen
+   status is still remembered for the other ownership views. */
+.filter-group--inapplicable {
+  opacity: 0.45;
 }
 
 .loading-state,
