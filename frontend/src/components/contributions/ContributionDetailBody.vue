@@ -6,7 +6,7 @@
           <ContributionStatusBadge :status="contribution.status" />
           <ContributionTypeBadge :type="contribution.contribution_type" />
         </div>
-        <UserAvatar v-if="assignedAid" :aid="assignedAid" :name="assignedName ?? undefined" :size="36" class="assigned-avatar" />
+        <UserAvatar v-if="showAssignee" :aid="assignedAid!" :name="assignedName ?? undefined" :size="36" class="assigned-avatar" />
         <h2 class="header-title">
           <span><span v-if="contribution.reference" class="contribution-ref">{{ contribution.reference }}</span>{{ contribution.title }}</span>
           <q-btn
@@ -1068,6 +1068,7 @@ import { uploadFile, getFileUrl } from 'src/lib/api/client';
 import { useContributionWorkflow } from 'src/composables/useContributionWorkflow';
 import { buildEvidenceRequest as buildEvidencePayload, round2 } from 'src/lib/evidenceRequest';
 import { sortSiblings } from 'src/lib/contributions/ordering';
+import { showsAssigneeAvatar } from 'src/lib/contributionStatus';
 import CreateContributionDialog from 'src/components/projects/CreateContributionDialog.vue';
 import ContributionDetailDialog from 'src/components/projects/ContributionDetailDialog.vue';
 import UserAvatar from 'src/components/profiles/UserAvatar.vue';
@@ -1400,6 +1401,12 @@ const assignedName = computed(() => {
     ?? props.contribution.assigned_contributor_name
     ?? assignedAid.value.slice(0, 12) + '...';
 });
+// Only surface the assignee avatar once the contribution is actually assigned
+// (or later/terminal) — not while confirmed/shared/offered with an inherited
+// assignee id, which implies nobody has taken the work yet (#907).
+const showAssignee = computed(() =>
+  !!assignedAid.value && showsAssigneeAvatar(props.contribution.status),
+);
 function assigneeName(c: Contribution): string {
   const aid = c.assigned_contributor_id ?? c.assigned_contributor;
   if (!aid) return '';

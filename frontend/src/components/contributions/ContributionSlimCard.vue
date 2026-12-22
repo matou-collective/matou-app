@@ -7,7 +7,7 @@
     <div class="slim-card-row top">
       <span class="slim-card-title"><span v-if="contribution.reference" class="contribution-ref">{{ contribution.reference }}</span>{{ contribution.title }}</span>
       <ContributionStatusBadge :status="contribution.status" />
-      <UserAvatar v-if="assignedAid" :aid="assignedAid" :name="assignedName ?? undefined" :size="24" />
+      <UserAvatar v-if="showAssignee" :aid="assignedAid!" :name="assignedName ?? undefined" :size="24" />
     </div>
     <div v-if="projectName" class="slim-card-project">{{ projectName }}</div>
     <div v-if="showOverdueLine && contribution.deadline" class="slim-card-overdue-line">
@@ -23,6 +23,7 @@ import type { Contribution } from 'src/lib/api/contributions';
 import { useProfilesStore } from 'stores/profiles';
 import { useProjectsStore } from 'stores/projects';
 import { formatDate } from 'src/lib/formatDate';
+import { showsAssigneeAvatar } from 'src/lib/contributionStatus';
 import ContributionStatusBadge from './ContributionStatusBadge.vue';
 import UserAvatar from 'src/components/profiles/UserAvatar.vue';
 
@@ -58,6 +59,13 @@ const assignedName = computed(() => {
     ?? assignedAid.value.slice(0, 12) + '...'
   );
 });
+
+// Gate the assignee avatar on an actually-assigned status, not just a populated
+// assignee id — a confirmed/shared/offered (sub-)contribution inherits its
+// parent's contributor but nobody has accepted the work yet (#907).
+const showAssignee = computed(() =>
+  !!assignedAid.value && showsAssigneeAvatar(props.contribution.status),
+);
 
 const projectName = computed(() => {
   if (!props.contribution.project_id) return '';
