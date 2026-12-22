@@ -69,6 +69,12 @@
             {{ f.label }}
           </button>
         </div>
+        <p
+          v-if="activeFilter === 'all' && hiddenArchivedCount > 0"
+          class="hidden-indicator"
+        >
+          {{ hiddenArchivedLabel }}
+        </p>
         <div v-if="filteredProjects.length === 0" class="empty-state">
           <Target :size="48" class="empty-icon" />
           <h3>No projects yet</h3>
@@ -110,6 +116,7 @@ import ProjectForm from 'src/components/projects/ProjectForm.vue';
 import {
   filterMyProjects,
   filterAllProjects,
+  countHiddenArchived,
   sortByCreatedDesc,
   type MyProjectsView,
   type AllProjectsFilter,
@@ -182,6 +189,15 @@ const myProjectsFiltered = computed(() =>
 const filteredProjects = computed(() =>
   sortByCreatedDesc(filterAllProjects(projectsStore.projects, activeFilter.value)),
 );
+
+// Count of archived projects hidden from the default "All" view. Shown as a
+// small indicator; the "Archived" pill reveals them on demand.
+const hiddenArchivedCount = computed(() => countHiddenArchived(projectsStore.projects));
+
+const hiddenArchivedLabel = computed(() => {
+  const n = hiddenArchivedCount.value;
+  return `${n} ${n === 1 ? 'project' : 'projects'} hidden`;
+});
 
 onMounted(async () => {
   await projectsStore.fetchProjects();
@@ -373,6 +389,12 @@ async function handleCreateSubmit(data: {
     border-color: var(--matou-accent);
     color: var(--matou-foreground);
   }
+}
+
+.hidden-indicator {
+  color: var(--matou-muted-foreground);
+  font-size: 0.8rem;
+  margin: -8px 0 16px;
 }
 
 .loading-state,

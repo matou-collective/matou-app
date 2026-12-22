@@ -38,12 +38,25 @@ export function filterMyProjects(list: Project[], view: MyProjectsView): Project
 /**
  * "All Projects" filter.
  *
- * The default 'all' filter hides completed projects — the "Completed" pill
- * reveals them on demand. Every other filter matches its status exactly.
+ * The default 'all' filter hides both completed and archived projects — the
+ * "Completed" and "Archived" pills reveal them on demand. Every other filter
+ * matches its status exactly.
  */
 export function filterAllProjects(list: Project[], filter: AllProjectsFilter): Project[] {
-  if (filter === 'all') return list.filter((p) => p.status !== 'completed');
+  if (filter === 'all') {
+    return list.filter((p) => p.status !== 'completed' && p.status !== 'archived');
+  }
   return list.filter((p) => p.status === filter);
+}
+
+/**
+ * Count of archived projects hidden by the default 'all' view.
+ *
+ * Feeds the "x projects hidden" indicator; derived from the full project set
+ * so it does not depend on the currently selected filter.
+ */
+export function countHiddenArchived(list: Project[]): number {
+  return list.filter((p) => p.status === 'archived').length;
 }
 
 function createdTime(v?: string): number {
