@@ -80,6 +80,13 @@ interface EditArgs {
   assignee?: string;
 }
 
+export async function acceptOffer(ctx: ToolContext, args: { contribution_id: string }): Promise<unknown> {
+  // Acts as the configured acting identity (MATOU_USER_AID) via { rbac: true }, which
+  // attaches the X-User-AID header. The backend requires the contribution to be `offered`
+  // to that identity, or `shared`; a wrong recipient/status surfaces as a MatouApiError.
+  return ctx.client.post(`/api/v1/contributions/${args.contribution_id}/accept-offer`, {}, { rbac: true });
+}
+
 export async function editContribution(ctx: ToolContext, args: EditArgs): Promise<unknown> {
   const payload: Record<string, unknown> = {};
   if (args.title !== undefined) payload.title = args.title;
@@ -182,6 +189,23 @@ export function registerWorkflowTools(server: McpServer, ctx: ToolContext): void
         { rbac: true },
       );
     },
+  );
+
+  defineTool(
+    server,
+    ctx,
+    {
+      name: "accept_offer",
+      description:
+        "Accept a contribution that was offered to you. Acts as the configured acting identity " +
+        "(MATOU_USER_AID): the contribution must be `offered` to that identity, or `shared` (any member " +
+        "may accept a shared contribution). On success the contribution is assigned to the acting identity " +
+        "and moves to status `assigned`. Re-accepting one already assigned to you is a no-op. A wrong " +
+        "recipient or wrong status (e.g. \"contribution is offered to X, not Y\") surfaces as an error.",
+      schema: { contribution_id: z.string() },
+      mutating: true,
+    },
+    (args) => acceptOffer(ctx, args as unknown as { contribution_id: string }),
   );
 
   defineTool(
