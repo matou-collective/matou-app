@@ -133,7 +133,7 @@
           <q-icon name="error_outline" size="48px" class="empty-icon" color="negative" />
           <h3>Failed to load contributions</h3>
           <p>{{ store.error }}</p>
-          <q-btn flat no-caps label="Retry" color="primary" @click="loadContributions" />
+          <q-btn flat no-caps label="Retry" color="primary" @click="loadContributions({ force: true })" />
         </div>
 
         <div v-else-if="filteredContributions.length === 0" class="empty-state">
@@ -302,8 +302,12 @@ function handleViewContribution(c: Contribution) {
   void router.push({ name: 'contribution-detail', params: { id: c.id } });
 }
 
-function loadContributions() {
-  void store.fetchContributions();
+// Stale-while-revalidate: on mount the store serves a cached, in-place-patched
+// list instantly and only revalidates in the background when stale, so
+// returning to the page after an action no longer blanks to a full-screen
+// spinner (#923). `force` drives the explicit retry/refresh path.
+function loadContributions(opts?: { force?: boolean }) {
+  void store.fetchContributions(undefined, opts);
 }
 
 onMounted(() => {

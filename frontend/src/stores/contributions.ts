@@ -51,6 +51,15 @@ export const useContributionsStore = defineStore('contributions', () => {
   const currentContribution = ref<Contribution | null>(null);
   const isLoading = ref(false);
   const error = ref<string | null>(null);
+  // Timestamp of the last successful full-list fetch, used for the
+  // stale-while-revalidate guard below (#923).
+  const lastFetchedAt = ref(0);
+
+  // How long a cached list is treated as fresh enough to skip an on-return
+  // refetch entirely. Short enough that an explicit navigation still
+  // revalidates soon, but long enough that accepting a run of offers and
+  // bouncing back to the list doesn't refetch the whole set each time (#923).
+  const FRESH_TTL_MS = 30_000;
 
   const confirmedContributions = computed(() =>
     contributions.value.filter(c => c.status === 'confirmed'),
@@ -60,17 +69,41 @@ export const useContributionsStore = defineStore('contributions', () => {
     contributions.value.filter(c => c.status === 'assigned'),
   );
 
-  async function fetchContributions(params?: { project_id?: string; status?: string }) {
-    isLoading.value = true;
-    error.value = null;
+  async function fetchContributions(
+    params?: { project_id?: string; status?: string },
+    opts?: { force?: boolean },
+  ) {
+    const hasData = contributions.value.length > 0;
+    const fresh = Date.now() - lastFetchedAt.value < FRESH_TTL_MS;
+    // When we already hold a fresh, unfiltered list and the caller didn't force
+    // a reload, skip the fetch entirely so returning to the page is instant —
+    // e.g. after accepting an offer and navigating back (#923). In-place action
+    // patches (acceptOffer, etc.) keep the cached list correct meanwhile.
+    if (!opts?.force && !params && hasData && fresh) {
+      return;
+    }
+    // Stale-while-revalidate: with data already on screen, refresh in the
+    // background without flipping the blocking full-screen spinner, so the
+    // cached list stays visible instead of blanking out on every return (#923).
+    const foreground = !hasData;
+    if (foreground) {
+      isLoading.value = true;
+      error.value = null;
+    }
     try {
       const result = await apiList(params);
       contributions.value = result.contributions || [];
+      lastFetchedAt.value = Date.now();
+      error.value = null;
     } catch (e) {
-      error.value = e instanceof Error ? e.message : 'Failed to fetch contributions';
-      log.error('fetchContributions: %s', error.value);
+      const msg = e instanceof Error ? e.message : 'Failed to fetch contributions';
+      // Only surface the error when there's nothing cached to show; a failed
+      // background refresh keeps the existing list visible rather than
+      // replacing it with an error screen.
+      if (foreground) error.value = msg;
+      log.error('fetchContributions: %s', msg);
     } finally {
-      isLoading.value = false;
+      if (foreground) isLoading.value = false;
     }
   }
 
