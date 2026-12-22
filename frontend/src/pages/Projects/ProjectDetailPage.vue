@@ -1043,15 +1043,39 @@ function onDeleteContributionFromForm() {
 // helper stops the save and archive handlers from drifting on which lists they
 // refresh — the drift that left edited sub-contributions stale until a
 // navigation away and back (#751).
-async function refreshPlanAndContributions() {
+// Coalesce concurrent refreshes so a single action (e.g. archiving) never fires
+// two space-wide refetches at once: the handler's explicit refresh and the
+// SSE/tree-change watcher's own non-awaited refresh collapse into one in-flight
+// call. A change that lands mid-refresh sets a trailing flag so one more round
+// runs after the current one — no update is lost (#909).
+let refreshInFlight: Promise<void> | null = null;
+let refreshPending = false;
+
+async function refreshPlanAndContributions(): Promise<void> {
   if (!project.value) return;
-  await Promise.all([
-    projectsStore.fetchImplementationPlan(project.value.id),
-    projectsStore.fetchProjectContributions(project.value.id),
-  ]);
-  // Keep an open detail dialog in sync with the freshly-fetched data so an edit
-  // to the viewed contribution (or one of its sub-contributions) shows at once.
-  refreshViewingContribution();
+  if (refreshInFlight) {
+    refreshPending = true;
+    return refreshInFlight;
+  }
+  refreshInFlight = (async () => {
+    try {
+      do {
+        refreshPending = false;
+        const id = project.value?.id;
+        if (!id) break;
+        await Promise.all([
+          projectsStore.fetchImplementationPlan(id),
+          projectsStore.fetchProjectContributions(id),
+        ]);
+        // Keep an open detail dialog in sync with the freshly-fetched data so an
+        // edit to the viewed contribution (or a sub-contribution) shows at once.
+        refreshViewingContribution();
+      } while (refreshPending);
+    } finally {
+      refreshInFlight = null;
+    }
+  })();
+  return refreshInFlight;
 }
 
 // Re-point viewingContribution at the freshest copy from the refetched data so
@@ -1099,31 +1123,41 @@ async function doRestoreContribution(c: Contribution) {
 
 async function doArchiveContribution() {
   if (!archivingContribution.value || !project.value) return;
+  const archivedId = archivingContribution.value.id;
   archivingContribLoading.value = true;
   try {
     await contributionsStore.archive(
-      archivingContribution.value.id,
+      archivedId,
       archivingSubCount.value > 0 ? (subContribChoice.value ?? undefined) : undefined,
     );
-    // The dialog's allContributions prop reads from the flat project
-    // contributions list; without refreshing it, archived subs stay visible in
-    // the sub-list.
-    await refreshPlanAndContributions();
-    // Close the contribution detail dialog if it's showing the archived
-    // contribution (so user isn't left looking at a stale view of an
-    // archived item).
-    if (viewingContribution.value?.id === archivingContribution.value.id) {
-      showContributionDetail.value = false;
-      viewingContribution.value = null;
-    }
-    showArchiveContrib.value = false;
-    archivingContribution.value = null;
-    $q.notify({ type: 'positive', message: 'Contribution archived.' });
   } catch (e) {
+    // On failure, surface the error and leave the dialog open with the card
+    // intact — nothing was archived (#909).
     $q.notify({ type: 'negative', message: e instanceof Error ? e.message : 'Failed to archive contribution' });
-  } finally {
     archivingContribLoading.value = false;
+    return;
   }
+  // The archive request itself has already succeeded: clear the spinner and
+  // close the dialog NOW, rather than gating them on the full plan/contributions
+  // refetch below. The reporter saw the dialog keep spinning long after the card
+  // had already disappeared, because the spinner was bound to that redundant
+  // refetch (#909).
+  archivingContribLoading.value = false;
+  // Close the contribution detail dialog if it's showing the archived
+  // contribution (so the user isn't left looking at a stale view of an
+  // archived item).
+  if (viewingContribution.value?.id === archivedId) {
+    showContributionDetail.value = false;
+    viewingContribution.value = null;
+  }
+  showArchiveContrib.value = false;
+  archivingContribution.value = null;
+  $q.notify({ type: 'positive', message: 'Contribution archived.' });
+  // Reconcile the plan AND the flat project-contributions list (which backs the
+  // sub-contribution list) in the background so archived subs drop out of the
+  // view. This coalesces with the SSE/tree-change watcher's own refresh, so one
+  // archive triggers at most one concurrent space-wide refetch.
+  void refreshPlanAndContributions();
 }
 
 async function onContributionSave(payload: Record<string, unknown>) {
