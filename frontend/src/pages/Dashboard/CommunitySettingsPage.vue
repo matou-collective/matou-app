@@ -20,8 +20,9 @@
           Community-wide administration — roles, permissions and org details
         </p>
       </div>
-      <!-- Save changes belongs to the Roles section only (#398). Hidden on Data. -->
-      <div class="cs-actions" v-if="accessAllowed && section === 'roles'">
+      <!-- Save changes belongs to the Roles section only (#398). Hidden on Data
+           and on an IDSS backend, which has no Roles section (spec §3.3). -->
+      <div class="cs-actions" v-if="accessAllowed && section === 'roles' && !isIdssBackend">
         <button
           class="cs-btn primary"
           :disabled="!dirty || !store.canManageRoles || saving"
@@ -63,6 +64,13 @@
       <!-- Roles section (#398): the permission tables + org details. Kept
            mounted (v-show) so switching tabs never drops unsaved edits. -->
       <div v-show="section === 'roles'" class="cs-roles">
+      <!-- The RolePolicy / custom-role editor (the permission tables and the
+           add-a-role dialog) is hidden on an IDSS backend (ADR 0311 d.3, spec
+           §3.3): the community has exactly two roles from the two built-in
+           credentials, so there is no third list mapping credentials onto app
+           roles. Org details (below) stays. A Coa-only backend keeps the whole
+           editor. -->
+      <template v-if="!isIdssBackend">
       <q-banner
         v-if="!store.canManageRoles && !store.loading"
         class="bg-warning text-dark q-mb-md"
@@ -157,7 +165,7 @@
            community-only capability (it appears in this feature area but a project
            role cannot hold it), so it is disabled on the project rows. -->
       <section
-        v-if="editableGrants"
+        v-if="editableGrants && features.projects"
         class="cs-section projects-section"
         data-feature="projects"
       >
@@ -308,8 +316,13 @@
         </q-markup-table>
       </section>
 
-      <!-- Project roles: what you hold on one project. Project-scoped capabilities only. -->
-      <section v-if="editableGrants" class="cs-section project-section">
+      <!-- Project roles: what you hold on one project. Project-scoped capabilities only.
+           Project roles exist only on projects, so this table follows the projects feature. -->
+      <section
+        v-if="editableGrants && features.projects"
+        class="cs-section project-section"
+        data-feature="projects"
+      >
         <div class="section-header">
           <div>
             <h3 class="section-title">Project roles</h3>
@@ -391,7 +404,11 @@
            a project role appears only when it grandfather-holds one (per #201,
            project_steward's manage_governance) — that grant can be switched off
            but not re-added. -->
-      <section v-if="editableGrants" class="cs-section proposals-section">
+      <section
+        v-if="editableGrants && features.proposals"
+        class="cs-section proposals-section"
+        data-feature="proposals"
+      >
         <div class="section-header">
           <div>
             <h3 class="section-title">Proposals</h3>
@@ -470,7 +487,7 @@
            (send messages, manage channels, moderate messages) per community role.
            Chat capabilities are community-only, so project roles are not listed. -->
       <section
-        v-if="editableGrants"
+        v-if="editableGrants && features.chat"
         class="cs-section chat-section"
         data-feature="chat"
       >
@@ -535,7 +552,7 @@
            capabilities (post notices, manage notices) per community role. Notice
            capabilities are community-only, so project roles are not listed. -->
       <section
-        v-if="editableGrants"
+        v-if="editableGrants && features.notices"
         class="cs-section notices-section"
         data-feature="notices"
       >
@@ -596,6 +613,7 @@
           </tbody>
         </q-markup-table>
       </section>
+      </template>
 
       <!-- Org settings: the org profile. Saving requires
            manage_community_settings server-side (the backend 403s otherwise). -->
@@ -735,16 +753,33 @@ import { computed, onMounted, ref, watch } from "vue";
 import { useQuasar } from "quasar";
 import { useRoute, useRouter } from "vue-router";
 import { useRolePolicyStore } from "src/stores/rolePolicy";
+import { useAppStore } from "src/stores/app";
 import { useTypesStore } from "src/stores/types";
 import type { RoleDef, RoleScope } from "src/lib/api/rolePolicy";
 import { checkCommunitySettingsAccess } from "src/lib/api/communitySettings";
 import { fetchOrgConfig, saveOrgConfig, type OrgConfig } from "src/api/config";
+import { KIT } from "src/generated/kit";
 
 const $q = useQuasar();
 const route = useRoute();
 const router = useRouter();
 const store = useRolePolicyStore();
+const appStore = useAppStore();
 const typesStore = useTypesStore();
+
+// On an IDSS backend the RolePolicy / custom-role editor is hidden (ADR 0311
+// d.3, spec §3.3): the community has exactly two roles from the two built-in
+// credentials, so there is no third list mapping credentials onto app roles.
+// A Coa-only backend keeps the whole editor. Every switch keys on this.
+const isIdssBackend = computed(() => appStore.isIdssBackend);
+
+// A feature's permission table renders only when that feature is on in the
+// build's kit (#621) — the same source the nav reads (KIT.features). The
+// always-on sections (Community, Community roles, Org details) ignore this.
+// Note: hiding a table never touches its stored grants — editableGrants is
+// seeded from the full policy and saved back whole, so a disabled feature's
+// grants survive untouched and reappear if the feature is turned back on.
+const features = KIT.features;
 
 const checkingAccess = ref(true);
 const accessAllowed = ref(false);

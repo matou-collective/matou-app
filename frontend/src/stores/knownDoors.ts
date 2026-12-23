@@ -40,10 +40,16 @@ const STORAGE_KEY = 'matou_known_doors';
 /** The home site's URL, kept apart so it is never Forgotten (story 19). */
 const HOME_KEY = 'matou_home_door';
 
-/** Strip a trailing slash so `https://id.example.nz/` and `…nz` are one door. */
-function normalize(url: string): string {
+/** Strip a trailing slash so `https://id.example.nz/` and `…nz` are one door.
+ *  Exported as {@link normalizeDoor} so the deep-link door check
+ *  (`isDoorForThisApp`) compares a link's door against the descriptor's home
+ *  door with the byte-for-byte-same rule this store keys on (#893). */
+export function normalizeDoor(url: string): string {
   return url.trim().replace(/\/+$/, '');
 }
+
+/** Internal alias kept for the store body's existing call sites. */
+const normalize = normalizeDoor;
 
 export const useKnownDoorsStore = defineStore('knownDoors', () => {
   const doors = ref<Record<string, KnownDoor>>({});

@@ -82,7 +82,9 @@ func TestIsValidRole(t *testing.T) {
 		{"Verified Member", false},
 		{"SuperAdmin", false},
 		{"", false},
-		{"member", false},
+		{"member", true},   // the IDSS member role (IDSSRoleMember) maps onto Member
+		{"operator", true}, // the IDSS steward role maps onto Founding Member
+		{"MEMBER", false},  // only the exact IDSS strings map — no case folding
 	}
 
 	for _, tt := range tests {
@@ -302,5 +304,57 @@ func TestValidateCredentialJSON(t *testing.T) {
 	_, err = client.ValidateCredentialJSON("{invalid}")
 	if err == nil {
 		t.Error("expected error for invalid JSON")
+	}
+}
+
+// IDSS issues Membership with role "operator" (steward) or "member" (idss
+// credschema). Both must validate and carry the permissions of the builtin role
+// they map onto; before this every IDSS credential failed to sync with
+// "invalid role: operator" and the founder never reached the dashboard.
+func TestIDSSRolesMapOntoBuiltins(t *testing.T) {
+	if !IsValidRole("operator") || !IsValidRole("member") {
+		t.Fatalf("IDSS roles must validate: operator=%v member=%v", IsValidRole("operator"), IsValidRole("member"))
+	}
+	if got, want := GetPermissionsForRole("operator"), GetPermissionsForRole("Founding Member"); len(got) != len(want) {
+		t.Errorf("operator permissions = %v, want Founding Member's %v", got, want)
+	}
+	if got := GetPermissionsForRole("member"); len(got) != 2 {
+		t.Errorf("member permissions = %v, want Member's", got)
+	}
+	if IsValidRole("Operator") || IsValidRole("admin") {
+		t.Error("only the exact IDSS role strings map; anything else stays invalid")
+	}
+}
+
+// TestAdministratorSlugValidatesAsFoundingMember guards the end-to-end credential
+// sync path for ADR 0311 §3.4: the wallet syncs a held Administrator credential
+// with role "administrator" (the built-in's fixed slug). The sync endpoint runs
+// ValidateCredential → IsValidRole, so if "administrator" did not canonicalise to
+// a builtin the credential would be rejected and never reach
+// CredentialRoleLookup — a held Administrator would NOT yield the founding-member
+// bundle end to end. It must validate and carry the Founding Member permissions,
+// exactly as the legacy operator role does.
+func TestAdministratorSlugValidatesAsFoundingMember(t *testing.T) {
+	if !IsValidRole(IDSSRoleAdministrator) {
+		t.Fatalf("the administrator slug must validate so the synced credential is cached, not rejected")
+	}
+	if got := CanonicalRole(IDSSRoleAdministrator); got != "Founding Member" {
+		t.Errorf("CanonicalRole(%q) = %q, want Founding Member", IDSSRoleAdministrator, got)
+	}
+	if got, want := GetPermissionsForRole(IDSSRoleAdministrator), GetPermissionsForRole("Founding Member"); len(got) != len(want) {
+		t.Errorf("administrator permissions = %v, want Founding Member's %v", got, want)
+	}
+	// A credential carrying the slug passes ValidateCredential (the gate the sync
+	// endpoint applies before caching).
+	client, _ := NewClient(&Config{OrgAID: "EorgAID"})
+	cred := &Credential{
+		SAID:      "ECredSAID",
+		Issuer:    "EorgAID",
+		Recipient: "EmemberAID",
+		Schema:    "ESchemaSAID",
+		Data:      CredentialData{Role: IDSSRoleAdministrator},
+	}
+	if err := client.ValidateCredential(cred); err != nil {
+		t.Errorf("ValidateCredential with role administrator must pass, got %v", err)
 	}
 }

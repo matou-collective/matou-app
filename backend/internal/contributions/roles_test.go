@@ -21,6 +21,71 @@ func TestMapKERIRole(t *testing.T) {
 	}
 }
 
+// TestMapKERIRole_Administrator proves the Administrator credential slug
+// (idss#1948, ADR 0286 d.13) resolves to the same founding-member bundle the
+// legacy "operator"/"Founding Member" role string yields — so an IDSS founder
+// keeps their any-sync community-scope write rights once IDSS deletes the role
+// string. The "Founding Member" string itself is unchanged (Coa-hosted path).
+func TestMapKERIRole_Administrator(t *testing.T) {
+	admin := MapKERIRole(KERIRoleAdministrator)
+	operator := MapKERIRole("operator")
+	founding := MapKERIRole("Founding Member")
+
+	// Administrator grants exactly the six-role bundle the legacy strings yield.
+	want := []Role{
+		RoleMember, RoleContributor, RoleFoundingMember,
+		RoleOperationsSteward, RoleProjectSteward, RoleProjectLead,
+	}
+	for _, r := range want {
+		if !HasRole(admin, r) {
+			t.Errorf("administrator credential must grant %s, got %v", r, admin)
+		}
+	}
+	if len(admin) != len(operator) || len(admin) != len(founding) {
+		t.Errorf("administrator bundle %v must match operator %v and Founding Member %v", admin, operator, founding)
+	}
+
+	// It is admin-scope — the tier any-sync's write rules let change a member's
+	// role, exactly as an Operations Steward / Founding Member.
+	if !IsAdminScope(admin) {
+		t.Errorf("administrator must be admin-scope (may change member roles), got %v", admin)
+	}
+
+	// Coa-hosted communities have no Administrator credential; the "Founding
+	// Member" string still resolves as before.
+	if !HasRole(founding, RoleFoundingMember) {
+		t.Errorf("Founding Member string must be unchanged, got %v", founding)
+	}
+}
+
+// TestMapKERIRole_SlugIsTheCarrier pins the guard idss#1956 / ADR 0311 §3.4
+// needs: a role resolves from the built-in credential's fixed SLUG, never from a
+// display name the community renames freely and never from the `role` string
+// IDSS is deleting. The slug match is exact and case-sensitive, so a community
+// that renames its Administrator credential (e.g. to "Rangatira") cannot change
+// the resolved role — the display name never reaches MapKERIRole; only the
+// unchanging slug `administrator` does.
+func TestMapKERIRole_SlugIsTheCarrier(t *testing.T) {
+	// The lowercase slug is the carrier → the founding-member bundle.
+	if !HasRole(MapKERIRole(KERIRoleAdministrator), RoleFoundingMember) {
+		t.Errorf("the slug %q must resolve to the founding-member bundle", KERIRoleAdministrator)
+	}
+
+	// A display label — any case other than the exact slug — is NOT a carrier:
+	// a renamed Administrator shown as "Administrator", "Rangatira" or anything
+	// else falls through to plain member, so renaming the catalogue entry can
+	// never grant or revoke a role. Only the slug decides.
+	for _, displayName := range []string{"Administrator", "ADMINISTRATOR", "Rangatira", "Founding"} {
+		roles := MapKERIRole(displayName)
+		if HasRole(roles, RoleFoundingMember) {
+			t.Errorf("display name %q must not resolve to founding member (slug is the only carrier), got %v", displayName, roles)
+		}
+		if len(roles) != 1 || !HasRole(roles, RoleMember) {
+			t.Errorf("display name %q must fall through to plain member, got %v", displayName, roles)
+		}
+	}
+}
+
 func TestCanPerformAction_CreateContribution(t *testing.T) {
 	// Operations stewards can create any contribution
 	if !CanPerformAction([]Role{RoleOperationsSteward}, ActionCreateContribution) {

@@ -57,7 +57,12 @@ describe('decideFallbackPosture', () => {
 });
 
 describe('runSpaceFallback', () => {
-  const input = { apiUrl: API_URL, aid: 'EOperatorBenAID00000000000000000000000000000', credentialSaid: 'ECredSAID' };
+  const input = {
+    apiUrl: API_URL,
+    aid: 'EOperatorBenAID00000000000000000000000000000',
+    credentialSaid: 'ECredSAID',
+    admin: { name: 'Ben Tairea', email: 'ben@whakatohea.nz' },
+  };
 
   it('creates, proves and records the wallet\'s own spaces on 204 (AC1)', async () => {
     const d = deps();
@@ -65,7 +70,8 @@ describe('runSpaceFallback', () => {
     expect(result).toEqual({ outcome: 'created', spaces: CREATED });
 
     // Created BEFORE posting; signed over the DOOR address (not the sign-in site).
-    expect(d.createSpaces).toHaveBeenCalled();
+    // The founder's name/email ride along so the backend seeds a named profile (#903).
+    expect(d.createSpaces).toHaveBeenCalledWith(input.admin);
     expect(d.sign).toHaveBeenCalledWith(`idss-idp:${DOOR}:${input.aid}:${CHALLENGE}`);
 
     // Posted the three IDs + the four-field proof to the door.

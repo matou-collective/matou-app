@@ -9,6 +9,8 @@ import { useAppStore } from 'stores/app';
 import { useKERIClient, initKeriConfig } from 'src/lib/keri/client';
 import { getBackendIdentity, setBackendIdentity, initBackendUrl, initApiToken, installBackendAuth } from 'src/lib/api/client';
 import { secureStorage } from 'src/lib/secureStorage';
+import { getRecordedSpaces } from 'src/lib/clientConfig';
+import { backendNeedsRecordedSpaces } from 'src/lib/spaces/recordedSpaceFill';
 
 /**
  * Ensure the backend has identity configured. If the backend was restarted,
@@ -21,10 +23,20 @@ async function ensureBackendIdentity(
   if (!aid) return;
 
   const backendIdentity = await getBackendIdentity();
-  if (backendIdentity.configured && backendIdentity.aid === aid.prefix) {
+  // A backend identity saved without the community's spaces (a recovery before
+  // #645) is re-set so it picks up the IDs the IDSS descriptor records.
+  let recorded: Awaited<ReturnType<typeof getRecordedSpaces>> = null;
+  try {
+    recorded = await getRecordedSpaces();
+  } catch {
+    recorded = null;
+  }
+  const missingSpaces = backendNeedsRecordedSpaces(backendIdentity, recorded);
+  if (backendIdentity.configured && backendIdentity.aid === aid.prefix && !missingSpaces) {
     console.log('[KERI Boot] Backend identity already configured');
     return;
   }
+  if (missingSpaces) console.log('[KERI Boot] Backend identity has no community space — re-setting with the recorded spaces');
 
   // Backend identity is missing or stale — re-set it
   const savedMnemonic = await secureStorage.getItem('matou_mnemonic');
@@ -65,6 +77,24 @@ async function runFirstStewardFallback(): Promise<void> {
   }
 }
 
+/**
+ * Backfill a blank SharedProfile name/email from the held Membership credential
+ * (issue #903). Communities founded through the IDSS operator app before the
+ * space-creation fallback carried the founder's name/email hold a SharedProfile
+ * with an empty `displayName`, so the founder shows as "Unknown"; this fills it
+ * from the credential they already hold. A name the member has set is left
+ * alone. Lazily imported and best-effort — it never throws into boot.
+ */
+async function runProfileBackfill(): Promise<void> {
+  const { useProfileBackfill } = await import('src/composables/useProfileBackfill');
+  const action = await useProfileBackfill().run();
+  if (action.action === 'filled') {
+    console.log('[KERI Boot] SharedProfile name backfilled from Membership credential');
+  } else if (action.action === 'none' && action.reason === 'write-failed') {
+    console.warn('[KERI Boot] SharedProfile name backfill write was rejected — left for a later boot');
+  }
+}
+
 async function restoreIdentity(
   identityStore: ReturnType<typeof useIdentityStore>,
   onboardingStore: ReturnType<typeof useOnboardingStore>
@@ -96,9 +126,19 @@ async function restoreIdentity(
       // the community's steward API; every other posture (no content layer, IDs
       // already recorded, or no steward credential) is a no-op. Best-effort and
       // non-blocking — it never throws into boot.
-      runFirstStewardFallback().catch((err) => {
-        console.warn('[KERI Boot] Space-creation fallback deferred:', err);
-      });
+      runFirstStewardFallback()
+        .catch((err) => {
+          console.warn('[KERI Boot] Space-creation fallback deferred:', err);
+        })
+        .finally(() => {
+          // After the fallback settles (part 1 seeds a named profile for new
+          // communities), backfill any still-blank SharedProfile name from the
+          // held Membership credential — the retroactive fix for communities
+          // founded before part 1 (#903). Best-effort; never breaks boot.
+          runProfileBackfill().catch((err) => {
+            console.warn('[KERI Boot] Profile backfill deferred:', err);
+          });
+        });
     } else if (result.success) {
       console.log('[KERI Boot] Session restored but no AID found');
     } else if (result.error) {
@@ -193,6 +233,20 @@ export async function initializeApp(): Promise<void> {
     return;
   }
 
+  if (appStore.isBackendProvisioning) {
+    // IDSS backend whose org identity is not yet published (roster still being
+    // written, or /api/config momentarily 404'd). An IDSS-backed app never
+    // founds — it can only join (ADR 0226 decision 3) — so surface a "being set
+    // up by its stewards" message and land on welcome/join, never /setup.
+    console.log('[KERI Boot] IDSS backend still provisioning; org identity not yet available');
+    onboardingStore.setInitializationError(
+      'This community is being set up by its stewards — try again shortly.',
+    );
+    onboardingStore.setAppState('ready');
+    identityStore.setInitialized();
+    return;
+  }
+
   if (appStore.needsSetup) {
     // Server reachable but not configured - navigation guard will redirect
     console.log('[KERI Boot] Org not configured, navigation guard will redirect to setup');
@@ -235,6 +289,15 @@ export default boot(async ({ router }) => {
   // Registered once here (not inside initializeApp) so the splash retry can
   // re-run initialization without stacking duplicate guards.
   router.beforeEach(async (to, _from, next) => {
+    // An IDSS-backed app never founds — it can only join (ADR 0226 decision 3).
+    // The first-admin setup flow must never render on an IDSS backend, even if
+    // reached directly; send it home (welcome/join).
+    if (appStore.isIdssBackend && to.path === '/setup') {
+      console.log('[KERI Boot] IDSS backend never founds; refusing /setup');
+      next('/');
+      return;
+    }
+
     // If org needs setup and we're not already on setup page, redirect
     if (appStore.needsSetup && to.path !== '/setup') {
       console.log('[KERI Boot] Redirecting to setup (org not configured)');

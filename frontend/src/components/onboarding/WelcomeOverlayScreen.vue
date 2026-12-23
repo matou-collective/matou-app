@@ -133,9 +133,21 @@
         </div>
       </template>
 
+      <!-- A check failed outright: let the member try again instead of leaving
+           them with a disabled button and a force-close (#570) -->
+      <MBtn
+        v-if="canRetryFailed"
+        class="w-full retry-btn retry-failed-btn"
+        size="lg"
+        @click="onManualRetry"
+      >
+        <RefreshCw class="w-5 h-5 mr-2" />
+        Retry
+      </MBtn>
+
       <!-- Continue Button -->
       <MBtn
-        v-if="!waitingForSync"
+        v-else-if="!waitingForSync"
         class="w-full continue-btn"
         size="lg"
         :disabled="!allChecksPassed"
@@ -156,9 +168,13 @@ import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { CheckCircle2, XCircle, Circle, ArrowRight, Loader2, RefreshCw } from 'lucide-vue-next';
 import MBtn from '../base/MBtn.vue';
 import { useOnboardingStore } from 'stores/onboarding';
+import { canRetryFailedChecks } from 'src/lib/welcomeRetry';
 import { useIdentityStore } from 'stores/identity';
 import { useAppStore } from 'stores/app';
 import { useKERIClient } from 'src/lib/keri/client';
+import { getMembershipSchemaSaid } from 'src/lib/clientConfig';
+import { hasMembershipCredential } from 'src/lib/membership';
+import { useSpaceFallback, type SpaceFallbackAction } from 'src/composables/useSpaceFallback';
 import { setBackendIdentity, getSyncStatus, getProfiles } from 'src/lib/api/client';
 import { secureStorage } from 'src/lib/secureStorage';
 import { version as appVersion } from '../../../package.json';
@@ -424,6 +440,27 @@ function stopSyncPolling() {
   }
 }
 
+/**
+ * The message a FAILED community-space check shows (#887). When the descriptor
+ * named no spaces yet, name the real cause — a steward is told setting them up
+ * didn't finish (door unreachable/refused, or the new spaces aren't reachable
+ * yet); a non-steward is told to wait for a steward. Otherwise keep the original
+ * wording (the gateway genuinely has spaces recorded, or no content layer, so a
+ * missing space really is a backend-configuration matter).
+ */
+function communitySpaceFailureMessage(
+  spacesNotCreatedYet: boolean,
+  action: SpaceFallbackAction | null,
+): string {
+  if (!spacesNotCreatedYet) {
+    return 'No community space found — your backend may need reconfiguration';
+  }
+  if (action?.action === 'none' && action.reason === 'not-steward') {
+    return "This community's spaces haven't been set up yet. Please wait for a steward to create them, then tap Retry.";
+  }
+  return "This community's spaces haven't been set up yet. Setting them up didn't finish — check your connection, then tap Retry.";
+}
+
 async function runRecoveryChecks() {
   // Check 1: Identity recovered — already true (we're on this screen)
   const identityCheck = findCheck('identity');
@@ -483,6 +520,49 @@ async function runRecoveryChecks() {
   // so retry with backoff.
   const communityCheck = findCheck('community');
   communityCheck.status = 'checking';
+
+  // First-steward space-creation fallback (#534, #887). On a gateway whose
+  // descriptor carries a content layer but names no space IDs, the community's
+  // spaces have not been created yet. Run the SAME fallback the boot path uses
+  // (the shared useSpaceFallback composable) here, BEFORE the community-space
+  // check: a wallet that holds a steward credential creates and records the
+  // three spaces so an in-app recover → dashboard succeeds in one run instead
+  // of only after an app restart. The fallback looks at the steward credential
+  // itself, so the credential is now consulted before the space verdict on this
+  // path (it used to be the last check).
+  //
+  // The fallback NEVER pre-empts the community-space check — a descriptor can
+  // carry a non-empty `anysync` block with no recorded space IDs yet still have
+  // a reachable community space (the coa-shared / dev config-server document
+  // whose `community.aid` is blank, so no wallet is a steward of it). So we run
+  // the fallback, remember whether the descriptor named no spaces, and only turn
+  // that into the reworded failure message if the access check below actually
+  // FAILS — otherwise every such wallet would dead-end even when its space is
+  // reachable. A failed check against a no-spaces descriptor then says the
+  // spaces aren't created yet (a steward is told setting-up didn't finish; a
+  // non-steward is told to wait for a steward), not "reconfigure your backend".
+  let spacesNotCreatedYet = false;
+  let fallbackAction: SpaceFallbackAction | null = null;
+  try {
+    fallbackAction = await useSpaceFallback().run();
+    if (fallbackAction.action === 'fallback') {
+      // The descriptor had a content layer and no recorded spaces, and this
+      // wallet is a steward: it created / joined (or tried to). Either way the
+      // descriptor named no spaces.
+      console.log('[WelcomeOverlay] Space-creation fallback:', fallbackAction.result.outcome);
+      spacesNotCreatedYet = true;
+    } else if (fallbackAction.reason === 'not-steward') {
+      // Content layer present, no spaces recorded, and this wallet is not a
+      // steward of the community — only the `create-fallback` posture reports
+      // this reason, so the descriptor names no spaces.
+      spacesNotCreatedYet = true;
+    }
+  } catch (err) {
+    // Best-effort, exactly as on the boot path — a fallback failure must never
+    // break the recovery checks. Fall through to the community-space check.
+    console.warn('[WelcomeOverlay] Space-creation fallback deferred:', err);
+  }
+
   try {
     let hasAccess = false;
     for (let attempt = 0; attempt < 6; attempt++) {
@@ -500,7 +580,7 @@ async function runRecoveryChecks() {
       communityCheck.status = 'passed';
     } else {
       communityCheck.status = 'failed';
-      communityCheck.error = 'No community space found — your backend may need reconfiguration';
+      communityCheck.error = communitySpaceFailureMessage(spacesNotCreatedYet, fallbackAction);
       return;
     }
   } catch {
@@ -520,12 +600,17 @@ async function runRecoveryChecks() {
       credentialCheck.error = 'KERI client not connected';
       return;
     }
+    // Match the schema the community actually issues under (the descriptor's
+    // schemas.membership.said), not merely "any credential" — an IDSS founder
+    // holds a Membership credential of the community's OWN schema (#615).
+    const membershipSchema = await getMembershipSchemaSaid();
+    const myAid = identityStore.currentAID?.prefix ?? '';
     let found = false;
     for (let attempt = 0; attempt < 6; attempt++) {
       if (attempt > 0) await sleep(2000);
       const credentials = await client.credentials().list();
       console.log(`[WelcomeOverlay] Credential check attempt ${attempt + 1}: ${credentials.length} credentials`);
-      if (credentials.length > 0) {
+      if (hasMembershipCredential(credentials, { membershipSchema, holderAid: myAid })) {
         found = true;
         break;
       }
@@ -607,11 +692,15 @@ async function runReturningChecks() {
     }
     const credentials = await client.credentials().list();
     console.log(`[WelcomeOverlay] Returning user credential check: ${credentials.length} credentials`);
-    if (credentials.length > 0) {
+    // Match the descriptor's Membership schema, not merely "any credential" —
+    // an IDSS founder holds the community's OWN Membership schema (#615).
+    const membershipSchema = await getMembershipSchemaSaid();
+    const myAid = identityStore.currentAID?.prefix ?? '';
+    if (hasMembershipCredential(credentials, { membershipSchema, holderAid: myAid })) {
       credentialCheck.status = 'passed';
     } else {
-      // No credential — redirect to pending approval
-      console.log('[WelcomeOverlay] No credential found, redirecting to pending-approval');
+      // No membership credential — redirect to pending approval
+      console.log('[WelcomeOverlay] No membership credential found, redirecting to pending-approval');
       emit('needs-approval');
       return;
     }
@@ -672,6 +761,11 @@ async function retrySync() {
     await runReturningChecks();
   }
 }
+
+// A hard-failed check on a flow that can re-run its checks gets a Retry button.
+const canRetryFailed = computed(() =>
+  canRetryFailedChecks(onboardingStore.onboardingPath, waitingForSync.value, checks),
+);
 
 // Manual Retry button: reset the backoff so the user's explicit click restarts
 // auto-retry from a short delay, then re-run the checks.
@@ -734,12 +828,7 @@ onUnmounted(() => {
 
 <style lang="scss" scoped>
 .welcome-overlay {
-  background: linear-gradient(
-    135deg,
-    var(--matou-primary) 0%,
-    rgba(30, 95, 116, 0.9) 50%,
-    var(--matou-accent) 100%
-  );
+  background: var(--matou-brand-gradient);
   min-height: calc(100vh - var(--titlebar-height));
 }
 

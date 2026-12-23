@@ -78,15 +78,32 @@
       </div>
     </div>
 
-    <!-- Filters (apply to both list and timeline) -->
+    <!-- Filters (apply to both list and timeline). Ownership and status are
+         independent axes that combine with AND (issue #809). -->
     <div class="filter-row">
       <div class="filter-group">
         <button
-          v-for="f in scopeFilters"
+          v-for="f in ownershipFilters"
           :key="f.value"
           class="filter-pill"
-          :class="{ active: activeScopeFilter === f.value }"
-          @click="activeScopeFilter = f.value"
+          :class="{ active: activeOwnershipFilter === f.value }"
+          @click="activeOwnershipFilter = f.value"
+        >
+          {{ f.label }}
+        </button>
+      </div>
+
+      <div
+        class="filter-group"
+        :class="{ 'filter-group--inapplicable': !statusAxisEnabled }"
+        :title="statusAxisEnabled ? undefined : 'Status does not apply to “Offered to me”'"
+      >
+        <button
+          v-for="f in statusFilters"
+          :key="f.value"
+          class="filter-pill status-pill"
+          :class="{ active: activeStatusFilter === f.value }"
+          @click="activeStatusFilter = f.value"
         >
           {{ f.label }}
         </button>
@@ -116,7 +133,7 @@
           <q-icon name="error_outline" size="48px" class="empty-icon" color="negative" />
           <h3>Failed to load contributions</h3>
           <p>{{ store.error }}</p>
-          <q-btn flat no-caps label="Retry" color="primary" @click="loadContributions" />
+          <q-btn flat no-caps label="Retry" color="primary" @click="loadContributions({ force: true })" />
         </div>
 
         <div v-else-if="filteredContributions.length === 0" class="empty-state">
@@ -165,11 +182,14 @@ import { useIdentityStore } from 'stores/identity';
 import type { Contribution, CreateContributionRequest } from 'src/lib/api/contributions';
 import {
   applyContributionsView,
+  statusFilterApplies,
   resolveInitialViewMode,
-  SCOPE_FILTERS,
+  OWNERSHIP_FILTERS,
+  STATUS_FILTERS,
   TYPE_FILTERS,
   SORT_FIELDS,
-  type ScopeFilter,
+  type OwnershipFilter,
+  type StatusFilter,
   type SortField,
   type SortDirection,
   type ViewMode,
@@ -199,17 +219,45 @@ watch(viewMode, (v) => {
   localStorage.setItem(VIEW_MODE_STORAGE_KEY, v);
 });
 
-const SCOPE_STORAGE_KEY = 'matou:contributions:scope';
-const storedScope = localStorage.getItem(SCOPE_STORAGE_KEY) as ScopeFilter | null;
-const validScopes: ScopeFilter[] = SCOPE_FILTERS.map((f) => f.value);
-const activeScopeFilter = ref<ScopeFilter>(
-  storedScope && validScopes.includes(storedScope) ? storedScope : 'all',
-);
-watch(activeScopeFilter, (v) => {
-  localStorage.setItem(SCOPE_STORAGE_KEY, v);
+// Ownership axis (All / Mine / Offered to me), persisted independently.
+// Reads the legacy 'matou:contributions:scope' key as a one-time migration so a
+// stored 'mine' preference carries over (other legacy scopes were status-based).
+const OWNERSHIP_STORAGE_KEY = 'matou:contributions:ownership';
+const LEGACY_SCOPE_STORAGE_KEY = 'matou:contributions:scope';
+const validOwnership: OwnershipFilter[] = OWNERSHIP_FILTERS.map((f) => f.value);
+function initialOwnership(): OwnershipFilter {
+  const stored = localStorage.getItem(OWNERSHIP_STORAGE_KEY) as OwnershipFilter | null;
+  if (stored && validOwnership.includes(stored)) return stored;
+  if (localStorage.getItem(LEGACY_SCOPE_STORAGE_KEY) === 'mine') return 'mine';
+  return 'all';
+}
+const activeOwnershipFilter = ref<OwnershipFilter>(initialOwnership());
+watch(activeOwnershipFilter, (v) => {
+  localStorage.setItem(OWNERSHIP_STORAGE_KEY, v);
 });
 
-const scopeFilters = SCOPE_FILTERS;
+// Status axis (All / Open / Assigned / … / Overdue), persisted independently.
+const STATUS_STORAGE_KEY = 'matou:contributions:status';
+const validStatuses: StatusFilter[] = STATUS_FILTERS.map((f) => f.value);
+function initialStatus(): StatusFilter {
+  const stored = localStorage.getItem(STATUS_STORAGE_KEY) as StatusFilter | null;
+  if (stored && validStatuses.includes(stored)) return stored;
+  // Migrate a legacy status-based scope selection (e.g. 'assigned').
+  const legacy = localStorage.getItem(LEGACY_SCOPE_STORAGE_KEY) as StatusFilter | null;
+  if (legacy && validStatuses.includes(legacy)) return legacy;
+  return 'all';
+}
+const activeStatusFilter = ref<StatusFilter>(initialStatus());
+watch(activeStatusFilter, (v) => {
+  localStorage.setItem(STATUS_STORAGE_KEY, v);
+});
+
+const ownershipFilters = OWNERSHIP_FILTERS;
+const statusFilters = STATUS_FILTERS;
+// "Offered to me" isolates the `offered` status, which the status axis cannot
+// represent, so the status pills do not apply there (issue #922). Grey them
+// out to make the inapplicability obvious rather than silently ignored.
+const statusAxisEnabled = computed(() => statusFilterApplies(activeOwnershipFilter.value));
 const typeFilters = TYPE_FILTERS;
 const sortFields = SORT_FIELDS;
 
@@ -239,7 +287,8 @@ function toggleSortDirection() {
 
 const filteredContributions = computed(() =>
   applyContributionsView(store.contributions, {
-    scope: activeScopeFilter.value,
+    ownership: activeOwnershipFilter.value,
+    status: activeStatusFilter.value,
     type: activeTypeFilter.value,
     search: searchQuery.value ?? '',
     sortField: sortField.value,
@@ -253,8 +302,12 @@ function handleViewContribution(c: Contribution) {
   void router.push({ name: 'contribution-detail', params: { id: c.id } });
 }
 
-function loadContributions() {
-  void store.fetchContributions();
+// Stale-while-revalidate: on mount the store serves a cached, in-place-patched
+// list instantly and only revalidates in the background when stale, so
+// returning to the page after an action no longer blanks to a full-screen
+// spinner (#923). `force` drives the explicit retry/refresh path.
+function loadContributions(opts?: { force?: boolean }) {
+  void store.fetchContributions(undefined, opts);
 }
 
 onMounted(() => {
@@ -299,8 +352,8 @@ async function handleCreateSubmit(form: CreateContributionRequest) {
 
 .create-btn {
   background: transparent;
-  color: var(--matou-teal, #0d9488);
-  border: 2px solid var(--matou-teal, #0d9488);
+  color: var(--matou-teal);
+  border: 2px solid var(--matou-teal);
   border-radius: 10px;
   padding: 8px 16px;
   font-weight: 500;
@@ -309,7 +362,7 @@ async function handleCreateSubmit(form: CreateContributionRequest) {
   flex-shrink: 0;
 
   &:hover {
-    background: var(--matou-teal, #0d9488);
+    background: var(--matou-teal);
     color: white;
   }
 }
@@ -329,7 +382,7 @@ async function handleCreateSubmit(form: CreateContributionRequest) {
 
 .filter-pill {
   background: transparent;
-  border: 1px solid var(--matou-border, #e5e7eb);
+  border: 1px solid var(--matou-border);
   border-radius: 20px;
   padding: 5px 12px;
   font-size: 0.82rem;
@@ -343,15 +396,28 @@ async function handleCreateSubmit(form: CreateContributionRequest) {
     border-color: var(--matou-primary);
   }
 
+  &.status-pill.active {
+    background: var(--matou-accent-warm);
+    border-color: var(--matou-accent-warm);
+  }
+
   &.type-pill.active {
-    background: var(--matou-accent, #4a9d9c);
-    border-color: var(--matou-accent, #4a9d9c);
+    background: var(--matou-accent);
+    border-color: var(--matou-accent);
   }
 
   &:hover:not(.active) {
     border-color: var(--matou-primary);
     color: var(--matou-primary);
   }
+}
+
+/* "Offered to me" isolates the `offered` status, which the status axis cannot
+   represent, so the status pills do not apply there (issue #922). Grey the row
+   to make the inapplicability obvious; the pills stay clickable so the chosen
+   status is still remembered for the other ownership views. */
+.filter-group--inapplicable {
+  opacity: 0.45;
 }
 
 .loading-state,

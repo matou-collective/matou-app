@@ -1,0 +1,32 @@
+{
+  "_comment": "The shared contract sample for issue #889 — the `credentials` block exactly as the live idss gateway (rangahau-whakatohea.idss.nz, app 0.8.15 build 1) published it at `GET /api/client-config`. The gateway names the chosen name in `name` (idss internal/orgconfig/doc.go -> Credential.Name) and the mark in `look.mark`. The app's catalogue parser must read these. Mirror this sample on the idss side (idss #2599/#2600) so the two repos cannot drift apart silently.",
+  "version": "1.1",
+  "backend_kind": "idss",
+  "api_url": "https://rangahau-whakatohea.idss.nz/api/v1/idip",
+  "schemas": {
+    "membership": {
+      "said": "EMembershipSchemaSAID00000000000000000000000",
+      "oobi": "https://schema.rangahau-whakatohea.idss.nz/oobi/EMembershipSchemaSAID00000000000000000000000"
+    }
+  },
+  "credentials": [
+    {
+      "slug": "membership",
+      "name": "Uri o Te Whakatōhea Researchers",
+      "description": "Belonging to this community — the credential every member holds.",
+      "look": { "mark": "logo" }
+    },
+    {
+      "slug": "administrator",
+      "name": "Operator",
+      "description": "Administering this community — the credential that opens the control panel.",
+      "look": { "mark": "logo" }
+    },
+    {
+      "slug": "kaitiaki",
+      "name": "Kaitiaki",
+      "description": "Approve access to the IDSS and all services deployed",
+      "look": { "mark": "icon", "icon": "sprout", "background": "#7a4a1f" }
+    }
+  ]
+}

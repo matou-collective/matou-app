@@ -58,6 +58,7 @@ async function stubElectron(page: Page): Promise<void> {
       windowClose: async () => undefined,
       windowIsMaximized: async () => false,
       onUpdateDownloaded: noop,
+      isUpdateDownloaded: async () => false,
       installUpdate: async () => undefined,
       notify: async () => undefined,
       onNotificationClicked: noop,

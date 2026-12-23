@@ -18,7 +18,14 @@ import {
   parseDescriptor,
   UnsupportedDescriptorVersionError,
   schemaOobis as descriptorSchemaOobis,
+  membershipSchemaSaid as descriptorMembershipSchemaSaid,
+  committeeSchemaSaid as descriptorCommitteeSchemaSaid,
+  membershipSchemaOobi as descriptorMembershipSchemaOobi,
   signinUrl as descriptorSigninUrl,
+  recordedSpaces as descriptorRecordedSpaces,
+  credentialCatalogue as descriptorCredentialCatalogue,
+  BACKEND_KIND_IDSS,
+  type RecordedSpaces,
   type CommunityDescriptor,
   type DescriptorCommunity,
   type DescriptorSteward,
@@ -27,6 +34,7 @@ import {
   type DescriptorSignin,
   type DescriptorStack,
   type DescriptorApp,
+  type CatalogueEntry,
 } from './descriptor';
 
 // Environment-based config URL selection
@@ -97,6 +105,10 @@ export interface ClientConfig {
   signin?: DescriptorSignin;
   stack?: DescriptorStack;
   app?: DescriptorApp;
+  // The credential catalogue block (ADR 0311 d.6). Read via
+  // getCredentialCatalogue(); absent on every live IDSS community and every
+  // Coa-only backend today.
+  credentials?: CatalogueEntry[];
 }
 
 interface CachedConfig {
@@ -329,6 +341,20 @@ export async function getCommunityDescriptor(): Promise<CommunityDescriptor> {
 }
 
 /**
+ * The community's credential catalogue (ADR 0311 d.6), the single read every
+ * catalogue surface uses (the wallet cards, the issue picker, the invite preset,
+ * the roster cards). On an IDSS descriptor with a `credentials` block, that
+ * block; on one without, the two built-ins seeded under their default names; on
+ * a Coa-only backend, an empty list (app roles live in any-sync there). Cached
+ * beside {@link getCommunityDescriptor} via the config cache — a catalogue
+ * change the gateway republishes is reflected on the next uncached fetch.
+ */
+export async function getCredentialCatalogue(): Promise<CatalogueEntry[]> {
+  const config = await fetchClientConfig();
+  return descriptorCredentialCatalogue(parseDescriptor(config));
+}
+
+/**
  * The schema OOBIs the wallet resolves, taken from the descriptor's `schemas`
  * block rather than a built-in list (ADR 0226 decision 5). Empty on a 1.0
  * config server that serves no `schemas` block.
@@ -345,6 +371,57 @@ export async function getSchemaOobis(): Promise<string[]> {
 export async function getSchemaOobi(kind: string): Promise<string | undefined> {
   const config = await fetchClientConfig();
   return config.schemas?.[kind]?.oobi;
+}
+
+/**
+ * The Membership schema SAID this community issues under (issue #615): the one
+ * the descriptor names in `schemas.membership.said`, falling back to the Mātou
+ * constant only for a descriptor with no `schemas` block (coa-shared). Every
+ * membership check reads this so a correctly issued IDSS credential — of the
+ * community's OWN schema — is recognised as membership.
+ */
+export async function getMembershipSchemaSaid(): Promise<string> {
+  const config = await fetchClientConfig();
+  return descriptorMembershipSchemaSaid(parseDescriptor(config));
+}
+
+/**
+ * The committee schema SAID this community issues its komiti credentials under
+ * (`schemas.committee.said`), or `''` when the descriptor names none. The wallet
+ * uses it to recognise a komiti credential and keep its shared schema title
+ * ("IDSS Komiti Membership") off the card (#901).
+ */
+export async function getCommitteeSchemaSaid(): Promise<string> {
+  const config = await fetchClientConfig();
+  return descriptorCommitteeSchemaSaid(parseDescriptor(config));
+}
+
+/**
+ * The three space IDs an IDSS descriptor records (#645), or null when the
+ * backend is not IDSS or the record is not whole yet (the #1867 ceremony state).
+ */
+export async function getRecordedSpaces(): Promise<RecordedSpaces | null> {
+  const d = parseDescriptor(await fetchClientConfig());
+  if (d.backend_kind !== BACKEND_KIND_IDSS) return null;
+  return descriptorRecordedSpaces(d);
+}
+
+/**
+ * The community group AID the descriptor names (`community.aid`), the issuer of
+ * every credential on an IDSS community; empty when the document names none.
+ */
+export async function getCommunityAid(): Promise<string> {
+  const config = await fetchClientConfig();
+  return parseDescriptor(config).community?.aid ?? '';
+}
+
+/**
+ * The Membership schema OOBI from the descriptor's `schemas` block, or
+ * undefined when the document names none (a coa-shared backend).
+ */
+export async function getMembershipSchemaOobi(): Promise<string | undefined> {
+  const config = await fetchClientConfig();
+  return descriptorMembershipSchemaOobi(parseDescriptor(config));
 }
 
 /**

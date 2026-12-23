@@ -40,6 +40,8 @@
       v-model="showEditDialog"
       :project-id="contribution?.project_id ?? ''"
       :milestone-id="contribution?.milestone_id"
+      :milestones="milestones"
+      :can-move-milestone="canMoveMilestone"
       :editing="true"
       :contribution="(contribution as any)"
       :can-reassign="isKeriAdmin || isProjectLead || isProjectSteward"
@@ -326,6 +328,26 @@ const canEditContribution = computed(() => {
   return isKeriAdmin.value || isProjectLead.value || isProjectSteward.value;
 });
 
+// Milestones of the contribution's plan, offered as move destinations in the
+// edit dialog. Mirrors ProjectDetailPage's `milestones` (archived excluded).
+const milestones = computed(() => {
+  const projectId = contribution.value?.project_id;
+  if (!projectId) return [];
+  return (projectsStore.implementationPlans[projectId]?.milestones ?? []).filter(
+    (m) => m.status !== 'archived',
+  );
+});
+
+// Moving a contribution between milestones is a structural plan change, gated
+// exactly like ProjectDetailPage's canReorderContributions (lead/steward/admin,
+// disabled on archived projects). The dialog further restricts the picker to
+// top-level contributions with ≥2 milestones. (#924)
+const canMoveMilestone = computed(
+  () =>
+    (isKeriAdmin.value || isProjectLead.value || isProjectSteward.value) &&
+    project.value?.status !== 'archived',
+);
+
 const TERMINAL_STATUSES = ['signed_off', 'rewarded', 'archived', 'declined', 'cancelled', 'rejected'];
 
 // For evidence gating: check all children are in terminal states
@@ -513,8 +535,27 @@ async function handleSignOff() {
 
 async function handleEditSubmit(form: CreateContributionRequest | UpdateContributionRequest) {
   if (!contribution.value) return;
+  // milestone_id is not a plain-update field — a changed milestone routes
+  // through the dedicated move endpoint so membership stores stay in sync and
+  // the move is change-logged. Strip it from the update payload and relocate
+  // via the move action, mirroring ProjectDetailPage's onContributionSave. The
+  // dialog only emits milestone_id when the (top-level-only) picker is shown,
+  // so sub-contributions and other edit surfaces are unaffected. (#924)
+  const { milestone_id, ...rest } = form as {
+    milestone_id?: string;
+  } & UpdateContributionRequest;
+  const targetMilestoneId =
+    typeof milestone_id === 'string' && milestone_id !== contribution.value.milestone_id
+      ? milestone_id
+      : undefined;
   try {
-    await store.update(contribution.value.id, form as UpdateContributionRequest);
+    await store.update(contribution.value.id, rest as UpdateContributionRequest);
+    if (targetMilestoneId) {
+      await store.move(contribution.value.id, targetMilestoneId);
+      // Re-resolve the subtree so sub-contributions (which inherit the
+      // milestone through their parent) reflect the new milestone.
+      await store.fetchContribution(contribution.value.id);
+    }
     showEditDialog.value = false;
     $q.notify({ type: 'positive', message: 'Contribution updated!' });
   } catch {
@@ -629,8 +670,8 @@ async function handleCreateSubContributionSubmit(req: CreateContributionRequest)
   border-radius: 12px;
   margin-bottom: 8px;
 
-  &.approved { background: rgba(74, 157, 156, 0.12); color: var(--matou-accent); }
-  &.incomplete { background: rgba(30, 95, 116, 0.1); color: var(--matou-primary); }
+  &.approved { background: color-mix(in srgb, var(--matou-accent) 12%, transparent); color: var(--matou-accent); }
+  &.incomplete { background: color-mix(in srgb, var(--matou-primary) 10%, transparent); color: var(--matou-primary); }
   &.declined { background: rgba(200, 70, 58, 0.1); color: var(--matou-destructive); }
 }
 

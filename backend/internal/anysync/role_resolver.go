@@ -150,6 +150,17 @@ func (r *HistoryRoleResolver) RolesForAIDAt(aid string, at int64) ([]contributio
 // history entry whose timestamp <= at applies, defaulting to member for a known
 // AID with no (or not-yet) recorded role. An AID with neither an admin override,
 // role history, nor an ACL binding is unknown → ok=false.
+//
+// The role value here is the any-sync CommunityProfile tree's "role" set-op
+// (RoleHistoryFromTree), NOT the Membership ACDC's `role` attribute idss#1956
+// deletes — a distinct carrier. It is fed through contributions.MapKERIRole, so
+// a profile whose role is the built-in slug `administrator` (ADR 0311 §3.4)
+// already resolves to the founding-member bundle from the slug, not from any
+// display name. The held-credential resolution the §3.4 acceptance calls for —
+// "a received Administrator upgrades the holder even when the community trees
+// won't sync" — is the HTTP RBAC credential-cache path (CredentialRoleLookup ←
+// the wallet's slug-keyed credential sync, keri.CanonicalRole), not this
+// any-sync write-rules resolver, which reads only synced tree state by design.
 func rolesForAIDAt(snap RoleSnapshot, aid string, at int64) ([]contributions.Role, bool) {
 	if snap.AdminAIDs[aid] {
 		return contributions.MapKERIRole("Founding Member"), true

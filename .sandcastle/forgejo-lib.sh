@@ -26,8 +26,35 @@
 _forgejo_get() { curl -sf --max-time 30 -H "Authorization: token ${FORGEJO_TOKEN:-}" "$@"; }
 _forgejo_code() { curl -s -o /dev/null -w '%{http_code}' --max-time 30 -H "Authorization: token ${FORGEJO_TOKEN:-}" "$@"; }
 
-forgejo_get() { # forgejo_get <path-suffix> -> body on stdout | rc = curl's
-  _forgejo_get "$FORGEJO_API$1"
+# Bounded retry for the GET path (idss #2048 — the API half of #1411, which gave
+# every GIT-transport surface retry-with-backoff but left this one bare). The
+# app-report triage stage makes ~11 sequential GETs (labels + issue pages +
+# per-report comments), so a sub-minute Forgejo latency spike or 5xx reddened a
+# whole tick with near-certainty — each un-retried call died under `set -e` on
+# curl's non-zero rc. A GET is idempotent, so riding out a blip is safe; each
+# attempt is still bounded by _forgejo_get's `--max-time`, and a SUSTAINED outage
+# still exhausts the attempts and dies loud (the caller's verdict then names the
+# stage), exactly as before — just not on the first spike.
+#
+# The retry lives HERE, on the public GET, NEVER in _forgejo_get: forgejo_post
+# and forgejo_attach_issue_asset_url route a POST through the same _forgejo_get
+# helper, and a retried POST would double-post a comment or an asset. POSTs are
+# never retried.
+FORGEJO_GET_RETRIES="${FORGEJO_GET_RETRIES:-3}"
+FORGEJO_GET_BACKOFF="${FORGEJO_GET_BACKOFF:-2}"
+
+forgejo_get() { # forgejo_get <path-suffix> -> body on stdout | rc = curl's (transient GETs retried — #2048)
+  local attempt=1 delay="$FORGEJO_GET_BACKOFF" out rc=0
+  while :; do
+    # Capture-then-emit so the loop sees curl's rc without aborting under the
+    # caller's errexit. $(...) strips a trailing newline, but every consumer
+    # pipes the body through jq (newline-insensitive), matching how callers
+    # already wrap this in their own $(...).
+    out="$(_forgejo_get "$FORGEJO_API$1")" && { printf '%s' "$out"; return 0; }
+    rc=$?
+    [ "$attempt" -ge "$FORGEJO_GET_RETRIES" ] && return "$rc"
+    sleep "$delay"; delay=$((delay * 2)); attempt=$((attempt + 1))
+  done
 }
 
 forgejo_post() { # forgejo_post <path-suffix> <json-body> -> body on stdout | rc = curl's
@@ -97,6 +124,25 @@ forgejo_attach_issue_asset() { # forgejo_attach_issue_asset <issue-num> <file-pa
     "$FORGEJO_API/issues/$1/assets"
 }
 
+forgejo_attach_issue_asset_url() { # forgejo_attach_issue_asset_url <issue-or-pr-num> <file-path> [display-name] -> the attachment's browser_download_url on stdout (empty on ANY failure); rc 0 always
+  # forgejo_attach_issue_asset answers with an HTTP code — enough for "did the
+  # evidence land", not for EMBEDDING it where a reviewer reads (idss ADR 0267:
+  # a landing-pr PR shows its screenshots). PRs share the issue number space, so
+  # the issue-level asset endpoint takes a PR number unchanged. Raw-capture then
+  # filter (never curl|jq). The mime type follows the extension; png by default.
+  local file="$2" name="${3:-$(basename "$2")}" mime resp
+  [ -f "$file" ] || return 0
+  case "${name,,}" in
+    *.jpg|*.jpeg) mime=image/jpeg ;;
+    *.webp)       mime=image/webp ;;
+    *.gif)        mime=image/gif ;;
+    *)            mime=image/png ;;
+  esac
+  resp="$(_forgejo_get -X POST -F "attachment=@${file};filename=${name};type=${mime}" \
+    "$FORGEJO_API/issues/$1/assets" 2>/dev/null)" || return 0
+  jq -r '.browser_download_url // empty' <<<"$resp" 2>/dev/null || true
+}
+
 forgejo_add_labels() { # forgejo_add_labels <issue-num> <label-ids-csv> -> HTTP code
   # POST /labels ADDS to the set (only PUT replaces) — the label-PATCH-ignored
   # lesson every caller used to re-learn: a `labels` field in a PATCH on the
@@ -152,6 +198,26 @@ forgejo_merged_pr_for() { # forgejo_merged_pr_for <head-branch> -> newest MERGED
   jq -r --arg b "$branch" '[.[]? | select(.head.ref==$b and .merged==true)] | sort_by(.number) | reverse | .[0].number // empty' <<<"$resp" 2>/dev/null
 }
 
+forgejo_closing_merged_pr() { # forgejo_closing_merged_pr <N> [exclude-branch] -> newest MERGED PR number whose body has a `closes #N` closing-ref (from a branch != exclude-branch) on stdout (empty if none); rc = curl's on the GET
+  # #151: a multi-host race lets two hosts each complete the same ticket. The
+  # WINNER merges — often on a `sandcastle/worker/*` branch, which
+  # forgejo_merged_pr_for (agent/issue-<N> ONLY, by #108 design) never sees — and
+  # its `closes #N` closes the issue on main. The LOSER's close-report must be
+  # able to recognise that the work already landed via ANY branch's PR, so it can
+  # self-close as superseded rather than dead-end `agent-blocked`. Match Forgejo's
+  # own closing keywords (close/fix/resolve + s/d/es/ed) on `#N` with a trailing
+  # word boundary (so `#28` never matches `#280`); exclude the caller's own agent
+  # branch so the #108 reconcile path keeps its distinct handling.
+  local n="$1" exclude="${2:-}" resp
+  resp="$(forgejo_get "/pulls?state=closed&limit=50")" || return 1
+  jq -r --arg n "$n" --arg ex "$exclude" '
+    [ .[]?
+      | select(.merged==true)
+      | select((.head.ref // "") != $ex)
+      | select((.body // "") | test("(?i)(clos(e|es|ed)|fix(es|ed)?|resolv(e|es|ed))\\s+#" + $n + "\\b"))
+    ] | sort_by(.number) | reverse | .[0].number // empty' <<<"$resp" 2>/dev/null
+}
+
 forgejo_create_pr() { # forgejo_create_pr <title> <head> <base> <body> -> response JSON on stdout | rc = curl's
   forgejo_post "/pulls" \
     "$(jq -n --arg t "$1" --arg h "$2" --arg base "$3" --arg b "$4" '{title:$t, head:$h, base:$base, body:$b}')"
@@ -191,6 +257,17 @@ forgejo_close_pr() { # forgejo_close_pr <pr-number> -> HTTP code on stdout, rc 0
     "$FORGEJO_API/pulls/$1" -d '{"state":"closed"}'
 }
 
+forgejo_reopen_issue() { # forgejo_reopen_issue <issue-num> -> HTTP code on stdout, rc 0 always
+  # PATCH the issue state back to open. The false-green reconcile (#283) reopens
+  # an issue a push-mode close-report closed against the worker branch when the
+  # host's later land rolled back and `main` never carried the commits — the
+  # inverse of forgejo_close_pr, same "what code did it get" tolerate-the-outcome
+  # shape (a `labels` field here would be ignored — GOTCHAS 2 — so the relabel is
+  # a separate /labels call).
+  _forgejo_code -X PATCH -H 'Content-Type: application/json' \
+    "$FORGEJO_API/issues/$1" -d '{"state":"open"}'
+}
+
 forgejo_pr_combined_status() { # forgejo_pr_combined_status <pr-number> -> CombinedStatus JSON on stdout; rc non-zero if the head sha is unknown or the GET fails
   # The merge-if-green gate (#15) reads whether every required check on the PR
   # head is `success`. Forgejo's combined-status endpoint keys off a commit, not
@@ -217,6 +294,22 @@ forgejo_repo_default_merge_style() { # forgejo_repo_default_merge_style -> the r
   esac
 }
 
+# Transient-5xx posture for the #20 probe, matching list-ready-tasks.sh's api()
+# (#52): the probe is preflight's ONE live network call and preflight fails
+# CLOSED, so a brief Forgejo blip used to red the whole tick — 7 seconds in,
+# with the run reported as `preflight-red` as if the bot had lost its write
+# access (run 20865, 2026-09-09T21:46Z, GOTCHAS #217). Retry with exponential
+# backoff, each attempt bounded by _forgejo_get's `--max-time`. A sustained
+# outage still exhausts the attempts and reds, but names TRANSPORT, never a
+# permission verdict it never actually read.
+#
+# This loop keeps its OWN retry (and its own knobs/accounting) and so calls the
+# low-level _forgejo_get directly, NOT forgejo_get — forgejo_get now retries too
+# (idss #2048), and nesting the two would multiply the attempts and the
+# worst-case preflight latency. One retry locus per call path.
+FORGEJO_PROBE_RETRIES="${FORGEJO_PROBE_RETRIES:-3}"
+FORGEJO_PROBE_BACKOFF="${FORGEJO_PROBE_BACKOFF:-2}"
+
 forgejo_issue_write_probe() { # forgejo_issue_write_probe -> rc 0 if the bot has repo write; LOUD + rc 1 otherwise (#20)
   # Zero-token preflight probe: GET the repo root with the bot token and assert
   # the caller's `permissions` block grants write. #19 looked like four
@@ -228,10 +321,17 @@ forgejo_issue_write_probe() { # forgejo_issue_write_probe -> rc 0 if the bot has
   # deeper — close-report.sh closes-then-verifies and claim_mark_working pages
   # on a 403 label write — so the three layers together never again read a
   # permission gap as a clean close.
-  local resp push
-  resp="$(forgejo_get "")" || {
-    echo "forgejo: repo probe GET failed — cannot confirm the bot can write issues on $(forgejo_repo_slug)"
-    return 1; }
+  local resp push attempt=1 delay="$FORGEJO_PROBE_BACKOFF"
+  while :; do
+    resp="$(_forgejo_get "$FORGEJO_API")" && break
+    if [ "$attempt" -ge "$FORGEJO_PROBE_RETRIES" ]; then
+      echo "forgejo: repo probe GET failed after $attempt attempt(s) — $(forgejo_repo_slug) is unreachable or 5xx-ing; this is TRANSPORT, not a permission verdict (the bot's write access was never read)"
+      return 1
+    fi
+    sleep "$delay"
+    delay=$((delay * 2))
+    attempt=$((attempt + 1))
+  done
   push="$(jq -r '.permissions.push // false' <<<"$resp" 2>/dev/null)"
   [ "$push" = "true" ] && return 0
   echo "forgejo: the bot has no write access (permissions.push=$push) on $(forgejo_repo_slug) — issue label/state writes will 403 (the machines team needs repo.issues + repo.pulls write, not just repo.code)"

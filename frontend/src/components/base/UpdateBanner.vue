@@ -14,6 +14,7 @@ import { isElectron } from 'src/lib/platform';
 
 interface UpdateAPI {
   onUpdateDownloaded: (callback: () => void) => void;
+  isUpdateDownloaded?: () => Promise<boolean>;
   installUpdate: () => Promise<void>;
 }
 
@@ -35,8 +36,17 @@ function dismiss() {
 }
 
 onMounted(() => {
-  getAPI()?.onUpdateDownloaded(() => {
+  const api = getAPI();
+  if (!api) return;
+  // Listen for a download that completes while the window is open...
+  api.onUpdateDownloaded(() => {
     visible.value = true;
+  });
+  // ...and ask the main process whether one already finished before we mounted,
+  // so a download that beat the renderer still shows the banner (#895). Guarded
+  // because an older preload bridge may not expose the query.
+  void api.isUpdateDownloaded?.().then((downloaded) => {
+    if (downloaded) visible.value = true;
   });
 });
 </script>
@@ -47,8 +57,10 @@ onMounted(() => {
   align-items: center;
   justify-content: center;
   gap: 12px;
-  padding: 6px 16px;
-  background: #1a7f8a;
+  /* Sits at the very top of the window, so on Android (edge-to-edge WebView) it
+     must clear the status bar itself; env() is 0 on web/Electron. */
+  padding: calc(6px + env(safe-area-inset-top)) 16px 6px;
+  background: var(--matou-primary);
   color: #ffffff;
   font-size: 13px;
   flex-shrink: 0;

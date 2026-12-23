@@ -132,6 +132,18 @@
             :error-message="adoptError ?? undefined"
             @adopt="adoptWitnesses"
           />
+          <StewardInboxNotice
+            v-if="isSteward"
+            :message="orgActInbox.lastError.value"
+            :pending-count="orgActInbox.pending.value"
+            :affected="skippedAffected"
+          />
+          <SoloStewardNudge
+            v-if="isSteward && orgSignerCount !== undefined"
+            :signer-count="orgSignerCount"
+            :org-aid="orgGroupAid"
+            @invite="showInviteModal = true"
+          />
           <div
             v-if="isSteward && (pollingError || unreachableApplicants.length > 0 || expiredRegistrations.length > 0)"
             class="card registration-alert"
@@ -163,13 +175,24 @@
             <div class="members-header">
               <h3 class="card-title" v-if="pendingMembers.length > 0">Pending</h3>
               <h3 class="card-title" v-else>Members</h3>
-              <button
-                class="invite-btn"
-                @click="showInviteModal = true"
-              >
-                <UserPlus class="w-4 h-4" />
-                Invite Member
-              </button>
+              <div class="members-header-actions">
+                <button
+                  v-if="isSteward && isIdssBackend"
+                  class="invite-btn secondary"
+                  data-test="manage-credentials-btn"
+                  @click="showCatalogueModal = true"
+                >
+                  <Layers class="w-4 h-4" />
+                  Credentials
+                </button>
+                <button
+                  class="invite-btn"
+                  @click="showInviteModal = true"
+                >
+                  <UserPlus class="w-4 h-4" />
+                  Invite Member
+                </button>
+              </div>
             </div>
             <template v-if="pendingMembers.length > 0">
               <div class="members-list">
@@ -203,6 +226,9 @@
     <!-- Invite Member Modal -->
     <InviteMemberModal ref="inviteModalRef" v-model="showInviteModal" :isSteward="isSteward" />
 
+    <!-- Manage the credential catalogue (IDSS steward only, spec §8) -->
+    <ManageCatalogueModal :show="showCatalogueModal" @close="showCatalogueModal = false" />
+
     <!-- Member Profile Dialog -->
     <ProfileModal
       :show="!!selectedMember"
@@ -212,6 +238,7 @@
       :isProcessing="isProcessing"
       :error="actionError || endorseError || attendanceError"
       :isSteward="isSteward"
+      :stewardBlockedReason="stewardReadiness.ready.value ? null : stewardReadiness.reason.value"
       :currentUserAid="identityStore.currentAID?.prefix || ''"
       :endorsements="selectedMemberEndorsements"
       :hasEndorsed="selectedMemberHasEndorsed"
@@ -221,10 +248,15 @@
       :canChangeRole="canManageMembers && !!selectedMemberSharedProfile && (selectedMemberSharedProfile.aid as string) !== (identityStore.currentAID?.prefix || '')"
       :canRemoveMember="canManageMembers && !!selectedMemberSharedProfile && (selectedMemberSharedProfile.aid as string) !== (identityStore.currentAID?.prefix || '')"
       :isRemoving="isRemoving"
+      :canManageStatus="isIdssBackend && canManageMembers && !!selectedMemberSharedProfile && (selectedMemberSharedProfile.aid as string) !== (identityStore.currentAID?.prefix || '')"
+      :membershipStatus="selectedMemberStatus"
+      :isUpdatingStatus="isProcessing"
       @close="handleCloseModal"
       @approve="handleApprove"
       @decline="handleDecline"
       @remove="handleRemoveMember"
+      @suspend="handleSuspendMember"
+      @readmit="handleReadmitMember"
       @endorse="handleEndorse"
       @mark-attended="handleMarkAttended"
       @role-updated="handleRoleUpdated"
@@ -246,8 +278,8 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch, onMounted, onUnmounted } from 'vue';
-import { useRouter } from 'vue-router';
+import { ref, computed, watch, onMounted, onUnmounted, nextTick } from 'vue';
+import { useRouter, useRoute } from 'vue-router';
 import {
   Moon,
   Sun,
@@ -261,17 +293,25 @@ import {
   RefreshCw,
   RotateCw,
   Loader2,
+  Layers,
 } from 'lucide-vue-next';
+import { getCommunityDescriptor } from 'src/lib/clientConfig';
+import { BACKEND_KIND_IDSS } from 'src/lib/descriptor';
 import { useBackendEvents } from 'src/composables/useBackendEvents';
 import { useAdminAccess } from 'src/composables/useAdminAccess';
 import { useIsMobile } from 'src/composables/useIsMobile';
 import { buildHeaderStats } from 'src/pages/dashboardHeaderStats';
 import { useOrgWitnessState } from 'src/composables/useOrgWitnessState';
 import WitnessAdoptionBanner from 'src/components/dashboard/WitnessAdoptionBanner.vue';
+import SoloStewardNudge from 'src/components/dashboard/SoloStewardNudge.vue';
+import StewardInboxNotice, { type AffectedMember } from 'src/components/dashboard/StewardInboxNotice.vue';
+import { useKERINotificationService } from 'src/composables/useKERINotificationService';
 import { fetchOrgConfig } from 'src/api/config';
 import { useRegistrationPolling, type PendingRegistration } from 'src/composables/useRegistrationPolling';
 import { useAdminActions } from 'src/composables/useAdminActions';
 import { useMultisigJoin } from 'src/composables/useMultisigJoin';
+import { useOrgActInbox } from 'src/composables/useOrgActInbox';
+import { useStewardReadiness } from 'src/composables/useStewardReadiness';
 import { useMultisigRotationSignal } from 'src/composables/useMultisigRotationSignal';
 import { useEndorsements } from 'src/composables/useEndorsements';
 import { useMoonPhase } from 'src/composables/useMoonPhase';
@@ -284,6 +324,7 @@ import { useIdentityStore } from 'stores/identity';
 import { useActivityStore } from 'stores/activity';
 import { useChatStore } from 'stores/chat';
 import InviteMemberModal from 'src/components/dashboard/InviteMemberModal.vue';
+import ManageCatalogueModal from 'src/components/dashboard/ManageCatalogueModal.vue';
 import ProfileCard from 'src/components/profiles/ProfileCard.vue';
 import ProfileModal from 'src/components/profiles/ProfileModal.vue';
 
@@ -323,11 +364,47 @@ const {
   approveRegistration,
   declineRegistration,
   removeMember,
+  suspendMember,
+  readmitMember,
   clearError,
   runAdoptWitnesses,
 } = useAdminActions();
 
-const { hasWitnesses: orgHasWitnesses, refresh: refreshOrgWitnesses } = useOrgWitnessState();
+const {
+  hasWitnesses: orgHasWitnesses,
+  signerCount: orgSignerCount,
+  orgAid: orgGroupAid,
+  refresh: refreshOrgWitnesses,
+} = useOrgWitnessState();
+
+// Peer stewards' issues/revokes replayed promptly; Approve gated until this
+// steward's app has joined, synced and adopted the org registry.
+const orgActInbox = useOrgActInbox();
+const stewardReadiness = useStewardReadiness();
+const notificationService = useKERINotificationService();
+
+// Map each skipped credential SAID (keys[0] unsignable, #709) to the member it
+// concerns: the credential's holder is its `sad.a.i`, resolved to a name via
+// the member list. Unresolvable SAIDs fall back to the truncated SAID.
+const skippedAffected = computed<AffectedMember[]>(() => {
+  const saids = orgActInbox.skipped.value;
+  if (saids.length === 0) return [];
+  const holderBySaid = new Map<string, string>();
+  for (const cred of notificationService.credentials.value as Array<{ sad?: { d?: string; a?: { i?: string } } }>) {
+    const sad = cred?.sad;
+    if (sad?.d && sad?.a?.i) holderBySaid.set(sad.d, sad.a.i);
+  }
+  const nameByAid = new Map<string, string>();
+  for (const m of allMembers.value) {
+    const aid = m.profile.aid as string | undefined;
+    const name = m.profile.name as string | undefined;
+    if (aid && name) nameByAid.set(aid, name);
+  }
+  return saids.map((said) => {
+    const aid = holderBySaid.get(said);
+    return { said, name: aid ? nameByAid.get(aid) ?? null : null };
+  });
+});
 const isAdoptingWitnesses = ref(false);
 const adoptError = ref<string | null>(null);
 
@@ -386,6 +463,7 @@ const profilesStore = useProfilesStore();
 const activityStore = useActivityStore();
 const chatStore = useChatStore();
 const router = useRouter();
+const route = useRoute();
 const membersCardRef = ref<HTMLElement | null>(null);
 const inviteModalRef = ref<InstanceType<typeof InviteMemberModal> | null>(null);
 
@@ -397,7 +475,7 @@ const showOverlay = computed(() =>
 );
 
 const overlayTitle = computed(() => {
-  if (isProcessing.value) return 'Issuing Membership Credential';
+  if (isProcessing.value) return statusActionLabel.value || 'Issuing Membership Credential';
   if (isEndorsing.value) return 'Issuing Endorsement';
   if (isMarkingAttended.value) return 'Recording Attendance';
   if (isInviting.value) return 'Creating Invitation';
@@ -418,6 +496,16 @@ function scrollToMembers() {
   el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   el.classList.add('bounce');
   el.addEventListener('animationend', () => el.classList.remove('bounce'), { once: true });
+}
+
+// The steward inbox deep-link (`matou://inbox`, #599) lands here with
+// `?focus=pending` so the steward sees their pending approvals, not the home
+// screen. Only a steward has the Pending card, so a non-steward (or a wallet
+// with no community) simply stays on its normal home — no scroll, no error.
+async function focusPendingApprovals() {
+  if (route.query.focus !== 'pending' || !isSteward.value) return;
+  await nextTick();
+  scrollToMembers();
 }
 
 function navigateToNotices(filter: 'event' | 'announcement' | 'update') {
@@ -449,6 +537,7 @@ watch(lastEvent, (event) => {
 
 const adminAids = ref<string[]>([]);
 const showInviteModal = ref(false);
+const showCatalogueModal = ref(false);
 const refreshingActivity = ref(false);
 
 async function refreshActivity() {
@@ -463,6 +552,14 @@ async function refreshActivity() {
   }
 }
 const isRemoving = ref(false);
+// Whether this community is served by an IDSS gateway — gates the roster-state
+// controls (suspend / re-admit), which have no meaning on a Coa-only backend
+// (spec §11). Resolved once on mount from the descriptor.
+const isIdssBackend = ref(false);
+// A title for the progress overlay while a roster-state act runs (suspend /
+// re-admit go through isProcessing, so without this the overlay would show the
+// generic issuance title).
+const statusActionLabel = ref('');
 const selectedMember = ref<{ shared?: Record<string, unknown>; community?: Record<string, unknown> } | null>(null);
 
 // Reactively track the selected member's SharedProfile from the store.
@@ -486,6 +583,14 @@ const selectedMemberCommunityProfile = computed(() => {
   const aid = selectedMember.value?.shared?.aid as string;
   if (!aid) return selectedMember.value?.community;
   return findCommunityProfile({ data: { aid } } as Record<string, unknown>) || selectedMember.value?.community;
+});
+
+// The selected member's roster standing as the app mirrors it locally
+// (CommunityProfile.membershipStatus, written by suspend/re-admit). Defaults to
+// 'active' — a member with no mirrored status is live.
+const selectedMemberStatus = computed(() => {
+  const status = (selectedMemberCommunityProfile.value?.membershipStatus as string) || 'active';
+  return status === 'suspended' ? 'suspended' : 'active';
 });
 
 // Find matching PendingRegistration for the selected member (enables approve/decline buttons)
@@ -576,6 +681,13 @@ onMounted(async () => {
   // Query the org's witness state for the migration banner
   await refreshOrgWitnesses();
 
+  // Resolve the backend kind once — the roster-state controls (suspend /
+  // re-admit) only apply on an IDSS gateway (spec §11).
+  try {
+    const descriptor = await getCommunityDescriptor();
+    isIdssBackend.value = descriptor.backend_kind === BACKEND_KIND_IDSS;
+  } catch { /* no descriptor → treat as non-IDSS */ }
+
   // Poll for multisig rotation notifications (e.g., after being promoted to steward)
   startMultisigPolling(5000);
 
@@ -605,17 +717,31 @@ onMounted(async () => {
   // Only poll for pending registrations if the user is a steward/admin
   if (isSteward.value) {
     startPolling();
+    orgActInbox.start();
+    stewardReadiness.start();
   }
 
   // Load activity and chat data for community stats
   activityStore.loadNotices();
   chatStore.loadChannels();
+
+  // A steward inbox deep-link (`matou://inbox`, #599) lands with `?focus=pending`
+  // — scroll the Pending card into view once admin status is known.
+  await focusPendingApprovals();
+});
+
+// Warm navigation: an inbox deep-link opened while the dashboard is already
+// mounted only changes the query (onMounted won't re-run), so react to it here.
+watch(() => route.query.focus, () => {
+  void focusPendingApprovals();
 });
 
 onUnmounted(() => {
   stopPolling();
   stopMultisigPolling();
   stopRotationSignalWatcher();
+  orgActInbox.stop();
+  stewardReadiness.stop();
 });
 
 watch(hasJoinedMultisig, async (joined) => {
@@ -624,6 +750,8 @@ watch(hasJoinedMultisig, async (joined) => {
     await recheckAdminStatus();
     if (isSteward.value) {
       startPolling();
+      orgActInbox.start();
+      stewardReadiness.start();
     }
   }
 });
@@ -865,6 +993,40 @@ async function handleRemoveMember(aid: string, reason?: string) {
   }
 }
 
+// Refresh BOTH profile stores after a status change: the status chip and the
+// Suspend/Re-admit toggle read membershipStatus off the CommunityProfile, which
+// findCommunityProfile reads from communityReadOnlyProfiles — loading only
+// loadCommunityProfiles (SharedProfiles) would leave the toggle stale until the
+// SSE profile:updated broadcast converges.
+async function refreshMemberProfiles() {
+  await Promise.all([
+    profilesStore.loadCommunityProfiles(),
+    profilesStore.loadCommunityReadOnlyProfiles(),
+  ]);
+}
+
+async function handleSuspendMember(aid: string) {
+  clearError();
+  statusActionLabel.value = 'Suspending Member';
+  try {
+    const success = await suspendMember(aid);
+    if (success) await refreshMemberProfiles();
+  } finally {
+    statusActionLabel.value = '';
+  }
+}
+
+async function handleReadmitMember(aid: string) {
+  clearError();
+  statusActionLabel.value = 'Re-admitting Member';
+  try {
+    const success = await readmitMember(aid);
+    if (success) await refreshMemberProfiles();
+  } finally {
+    statusActionLabel.value = '';
+  }
+}
+
 async function handleEndorse(message?: string) {
   clearEndorseError();
   const aid = selectedMember.value?.shared?.aid as string;
@@ -894,6 +1056,9 @@ function handleRoleUpdated(newRole: string) {
   if (selectedMember.value?.community) {
     (selectedMember.value.community as Record<string, unknown>).role = newRole;
   }
+  // A promote/demote changed the group's signer set — re-read it so the
+  // solo-steward nudge appears/disappears without a reload (#872).
+  void refreshOrgWitnesses();
 }
 </script>
 
@@ -910,7 +1075,7 @@ function handleRoleUpdated(newRole: string) {
   // bar. The negative margin has to live here, not on .welcome-header,
   // because this element's overflow:hidden would clip it. env() is 0 on
   // web/Electron, so this is a no-op there.
-  margin-top: calc(-1 * env(safe-area-inset-top));
+  margin-top: calc(-1 * var(--matou-safe-area-top));
 }
 
 .top-bar {
@@ -949,12 +1114,12 @@ function handleRoleUpdated(newRole: string) {
 
 // Welcome Header
 .welcome-header {
-  background: linear-gradient(135deg, var(--matou-brand), rgba(30, 95, 116, 0.9), var(--matou-brand-accent));
+  background: var(--matou-brand-gradient);
   padding: 2rem 1.5rem;
   // Edge-to-edge mobile: .dashboard-page pulls itself up under the status bar
   // (see above); pad the header by the inset so its content clears the bar
   // while the gradient paints behind it. env() is 0 on web/Electron.
-  padding-top: calc(2rem + env(safe-area-inset-top));
+  padding-top: calc(2rem + var(--matou-safe-area-top));
 }
 
 .welcome-content {
@@ -1184,6 +1349,12 @@ function handleRoleUpdated(newRole: string) {
   }
 }
 
+.members-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
 .invite-btn {
   display: flex;
   align-items: center;
@@ -1200,6 +1371,12 @@ function handleRoleUpdated(newRole: string) {
 
   &:hover {
     opacity: 0.9;
+  }
+
+  &.secondary {
+    background-color: transparent;
+    color: var(--matou-primary);
+    border: 1px solid var(--matou-border, #e5e7eb);
   }
 }
 
@@ -1387,11 +1564,11 @@ function handleRoleUpdated(newRole: string) {
   flex-shrink: 0;
 
   &.bg-primary-light {
-    background-color: rgba(30, 95, 116, 0.1);
+    background-color: color-mix(in srgb, var(--matou-primary) 10%, transparent);
   }
 
   &.bg-accent-light {
-    background-color: rgba(74, 157, 156, 0.1);
+    background-color: color-mix(in srgb, var(--matou-accent) 10%, transparent);
   }
 
   .icon {
@@ -1513,7 +1690,11 @@ function handleRoleUpdated(newRole: string) {
   }
 
   &.gradient-4 {
-    background: linear-gradient(135deg, rgba(30, 95, 116, 0.8), rgba(74, 157, 156, 0.8));
+    background: linear-gradient(
+      135deg,
+      color-mix(in srgb, var(--matou-primary) 80%, transparent),
+      color-mix(in srgb, var(--matou-accent) 80%, transparent)
+    );
   }
 }
 

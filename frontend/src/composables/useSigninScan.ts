@@ -28,12 +28,32 @@ export function signinLinkToLocation(text: string): RouteLocationRaw | null {
     name: 'signin-approve',
     query: {
       door: ask.door,
+      present: ask.present,
       c: ask.challenge,
       ...(ask.schemas.length ? { s: ask.schemas.join(',') } : {}),
       ...(ask.community ? { name: ask.community } : {}),
       ...(ask.service ? { service: ask.service } : {}),
+      // A control-panel code's two extras: the credential the door asks for
+      // (#683) and what the code offers — a seat unlock, or an unlock (#688).
+      // Dropping either would have the card answer a different ask than the one
+      // the door made.
+      ...(ask.credential ? { cred: ask.credential } : {}),
+      ...(ask.offer ? { offer: ask.offer } : {}),
     },
   };
+}
+
+/**
+ * The "this link is for another community" route (#893). It carries the link's
+ * door — the fact, shown as the address — and the community name the link
+ * claimed. Only the OS deep-link handler routes here: a link the member scans
+ * or pastes inside the app is a deliberate act and keeps the first-contact
+ * prompt (WS-A1, #535).
+ */
+export function foreignSigninLocation(ask: { door: string; community: string }): RouteLocationRaw {
+  const query: Record<string, string> = { door: ask.door };
+  if (ask.community) query.name = ask.community;
+  return { name: 'signin-foreign', query };
 }
 
 /** The result of an attempted scan, for the caller to surface. */
@@ -62,9 +82,16 @@ export async function scanSigninCode(router: Router): Promise<ScanOutcome> {
   }
 }
 
-/** Route a scanned/pasted sign-in link, or report it is not a code. */
+/** Route a scanned/pasted sign-in link, or report it is not a code. A locked
+ *  control panel's unlock is a sign-in code too — one that says it is an unlock
+ *  (#688) — so it takes the same route to the same card. */
 export async function routeSigninText(router: Router, text: string): Promise<ScanOutcome> {
-  const location = signinLinkToLocation(text.trim());
+  const trimmed = text.trim();
+  // No door check here: scanning or pasting a code inside this app is the
+  // member's own choice of app, so a site the app has not met goes to the
+  // first-contact prompt (WS-A1, #535), not the #893 refusal. That refusal is
+  // for links the OS delivered, where the member did not choose the app.
+  const location = signinLinkToLocation(trimmed);
   if (!location) return { status: 'not-a-code' };
   await router.push(location);
   return { status: 'navigated' };

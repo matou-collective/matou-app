@@ -75,12 +75,32 @@ vi.mock('stores/app', () => ({
   }),
 }));
 
+// The wallet holds a valid Membership credential of the community's schema,
+// issued to this device's AID (#615: the check now matches schema + holder,
+// not merely "any credential").
+const MEMBERSHIP_SCHEMA = 'ESchemaMembership0000000000000000000000000000';
+vi.mock('src/lib/clientConfig', () => ({
+  getMembershipSchemaSaid: async () => MEMBERSHIP_SCHEMA,
+}));
+
 vi.mock('src/lib/keri/client', () => ({
   useKERIClient: () => ({
     getSignifyClient: () => ({
-      credentials: () => ({ list: async () => [{ said: 'cred-1' }] }),
+      credentials: () => ({
+        list: async () => [
+          { sad: { d: 'cred-1', s: MEMBERSHIP_SCHEMA, a: { i: 'EAID-linked-device' } } },
+        ],
+      }),
     }),
   }),
+}));
+
+// The first-steward space-creation fallback (#887) now runs inside the recovery
+// checks before the community-space check. These tests exercise the sync-wait
+// gate, not the fallback, so stub it to the inert "spaces already recorded"
+// posture — a no-op that leaves the existing flow unchanged.
+vi.mock('src/composables/useSpaceFallback', () => ({
+  useSpaceFallback: () => ({ run: async () => ({ action: 'none', reason: 'already-recorded' }) }),
 }));
 
 const RETRYABLE = { success: false, retryable: true, error: 'private space not reachable' };

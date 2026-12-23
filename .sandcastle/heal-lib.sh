@@ -63,6 +63,36 @@ seam_verdict_signal() {
   printf '%s :: %s' "$stage" "$err"
 }
 
+# probe_api <url> <token> <outfile> — the Forgejo reachability/latency probe.
+# Records curl's OWN outcome so the healer can tell the four failures a blanket
+# `api_seconds=timeout` used to conflate (#1462): a fast 401/403 (auth — the
+# bot's token is broken, harness-infra, repairable), a genuine stall past
+# --max-time (curl exit 28 — a real timeout), a 5xx (remote degradation), and a
+# DNS/connect failure (exit 6/7). Writes three key=value lines to <outfile>:
+#   api_http=<code>       HTTP status; 000 when no response was received
+#   api_seconds=<t|timeout>  curl's time_total, EXCEPT the literal `timeout` on
+#                         a --max-time hit (exit 28) so today's parsers — the
+#                         watchdog's `sed -n 's/^api_seconds=//p'` read below and
+#                         the diagnosis prompt — keep working unchanged (AC3/AC4)
+#   api_curl_exit=<rc>    curl's exit code (0 ok, 28 timeout, 7 connect, 6 DNS…)
+# NOT `curl -sf`: -f collapses every non-2xx to one exit, and $? after
+# `read <<<"$(curl)"` is READ's status, not curl's — so capture the exit off the
+# assignment itself (guarded so it never trips the caller's set -e).
+probe_api() {
+  local url="$1" token="$2" out="$3" resp code t secs rc=0
+  resp="$(curl -s -o /dev/null --max-time 35 \
+    -w '%{http_code} %{time_total}' \
+    -H "Authorization: token $token" "$url")" || rc=$?
+  read -r code t <<<"$resp"
+  secs="${t:-timeout}"
+  [ "$rc" -eq 28 ] && secs="timeout"   # a genuine --max-time stall (AC3)
+  {
+    echo "api_http=${code:-000}"
+    echo "api_seconds=$secs"
+    echo "api_curl_exit=$rc"
+  } > "$out"
+}
+
 # The ledger: one file per signature, key=value lines. Keys: workflow,
 # first_seen, last_seen, attempts, repaired, thread_id.
 ledger_path() { echo "$HEALER_STATE/$1"; }
@@ -189,4 +219,30 @@ watchdog_detect() {
         then "\($wf)\tstreak"
       else empty end
   ' "$1"
+}
+
+# watchdog_run_url <runs-json-path> <workflow> — the web URL of the most recent
+# run for <workflow>, folding .workflow_id exactly as watchdog_detect emits its
+# label, so the watchdog can fetch THAT run's own job logs (#188). In watchdog
+# mode there is no RUN_URL env (healer.yml's hourly sweep never sets one), and
+# the only route that serves a job log is the run's WEB url + the job-log path
+# (`<run-url>/jobs/<n>/attempt/1/logs`) — the API url 404s (see the #188 table).
+# The evidence payload is `/actions/tasks` (not `/actions/runs`, which does not
+# scale — GOTCHAS 16), and THAT endpoint's rows carry the web url as `.url`,
+# never `.html_url` — so the old `.html_url`-only projection echoed empty for
+# every workflow on this Forgejo and #188 never fired in watchdog mode (#304).
+# Prefer `.html_url` (a payload shape that does carry it still wins) then fall
+# back to `.url`; both are read as DATA, never a literal `actions/runs` string
+# in the harness source, so the actions-endpoint ratchet stays green. Echoes
+# empty when a row carries neither (an older/foreign shape) — the caller then
+# records that the job log was not fetched (AC4), never a silent empty file.
+watchdog_run_url() {
+  jq -r --arg wf "$2" '
+    [.workflow_runs[]
+      | {wf: (if ((.workflow_id // "") | length) > 0
+              then (.workflow_id | sub("\\.ya?ml$"; "")) else .name end),
+         n: .run_number, url: (.html_url // .url // "")}
+      | select(.wf == $wf and (.url | length) > 0)]
+    | sort_by(-.n) | .[0].url // empty
+  ' "$1" 2>/dev/null
 }

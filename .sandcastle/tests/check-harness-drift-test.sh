@@ -34,6 +34,10 @@ export FACTORY_REPO="$factory_src"
 # "here" against $sc instead of the real .sandcastle/.
 sc="$tmp/sandcastle"; mkdir -p "$sc"
 cp "$script" "$sc/check-harness-drift.sh"
+# #403: the script sources git-net-lib.sh (for git_net) relative to its own dir,
+# so the throwaway sandcastle must carry it too — as a real consumer's
+# .sandcastle/ does (both are vendored side by side).
+cp "$here/../git-net-lib.sh" "$sc/git-net-lib.sh"
 cp "$factory_src/one.sh" "$sc/"
 printf 'echo two\n' >"$sc/two.sh"   # rev_a's content
 printf '%s\n' "$rev_a" >"$sc/FACTORY_REF"
@@ -54,6 +58,24 @@ printf '%s\n' "$rev_a" >"$sc/FACTORY_REF"
 run "$tmp/out" "$tmp/err"
 [ "$rc" -eq 0 ] || fail "in-sync copies should exit 0: $(cat "$tmp/err")"
 grep -q "^check-harness-drift: OK" "$tmp/out" || fail "in-sync copies should print OK: $(cat "$tmp/out")"
+pass=$((pass+1))
+
+# T2c (#403): the factory fetch — this gate's one live network call — is BOUNDED,
+# running through git_net (`timeout … git …`). A scoped `timeout` logger captures
+# the wrapper; a bare `git fetch` would never reach it.
+netbin403="$tmp/netbin403"; mkdir -p "$netbin403"
+cat >"$netbin403/timeout" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${TIMEOUT_LOG:-/dev/null}"
+while [ $# -gt 0 ]; do case "$1" in -*) shift ;; *) break ;; esac; done
+shift
+exec "$@"
+SH
+chmod +x "$netbin403/timeout"
+: >"$tmp/t403.log"
+( cd "$sc" && PATH="$netbin403:$PATH" TIMEOUT_LOG="$tmp/t403.log" bash ./check-harness-drift.sh ) >/dev/null 2>&1 || true
+grep -q "git .*fetch -q --depth 1 origin" "$tmp/t403.log" \
+  || fail "T2c: the factory fetch must go through git_net (#403): $(cat "$tmp/t403.log")"
 pass=$((pass+1))
 
 # T2b: leaked GIT_DIR (#129 / matou-app#232,#233). Reached from git-hooks/pre-push
@@ -220,6 +242,109 @@ run "$tmp/out" "$tmp/err"
 [ "$rc" -eq 0 ] || fail "no workflow dir must not fail the drift check: $(cat "$tmp/err")"
 grep -q "the standby-token wiring check had nothing to read" "$tmp/out" \
   || fail "an unreadable workflow set must be announced, not silently green: $(cat "$tmp/out")"
+pass=$((pass+1))
+
+# --- Transport posture (#1394 / #1359 git-transport half): a fake flaky git ---
+# Real git handles everything EXCEPT the first N network ops (fetch/clone),
+# which 503 while $FLAKY_COUNTER > 0, so the retry/TRANSPORT paths run for real
+# against the same local factory remote (no live network). FACTORY_FETCH_BACKOFF=0
+# keeps the tests instant.
+fakebin="$tmp/fakebin"; mkdir -p "$fakebin"
+real_git="$(command -v git)"
+cat >"$fakebin/git" <<EOF
+#!/usr/bin/env bash
+for a in "\$@"; do
+  case "\$a" in
+    fetch|clone)
+      n=0; [ -f "\$FLAKY_COUNTER" ] && n="\$(cat "\$FLAKY_COUNTER")"
+      if [ "\$n" -gt 0 ]; then
+        echo "\$((n-1))" >"\$FLAKY_COUNTER"
+        echo "fatal: unable to access '$FACTORY_REPO/': The requested URL returned error: 503" >&2
+        exit 128
+      fi
+      break ;;
+  esac
+done
+exec "$real_git" "\$@"
+EOF
+chmod +x "$fakebin/git"
+
+# T9: a TRANSIENT 5xx is ridden out. Attempt 1's fetch AND its clone fallback
+# both 503; the retry's fetch succeeds, so the drift check still completes
+# green — one blip must never red the seam at stage one (the ci run 21982 bug).
+printf '2\n' >"$tmp/flaky-counter"   # fail attempt 1 (fetch + clone), then succeed
+rc=0
+( cd "$sc" && PATH="$fakebin:$PATH" FLAKY_COUNTER="$tmp/flaky-counter" \
+    FACTORY_FETCH_RETRIES=3 FACTORY_FETCH_BACKOFF=0 bash ./check-harness-drift.sh ) \
+    >"$tmp/out" 2>"$tmp/err" || rc=$?
+[ "$rc" -eq 0 ] || fail "T9: a transient 5xx must be ridden out (rc=$rc): $(cat "$tmp/err")"
+grep -q "^check-harness-drift: OK" "$tmp/out" \
+  || fail "T9: should complete drift-clean after riding out the blip: $(cat "$tmp/out")$(cat "$tmp/err")"
+[ "$(cat "$tmp/flaky-counter")" = 0 ] \
+  || fail "T9: attempt 1's two network ops should be consumed: counter=$(cat "$tmp/flaky-counter")"
+pass=$((pass+1))
+
+# T10: a SUSTAINED outage — every attempt 503s. The gate never read drift, so it
+# must NOT green (GOTCHAS #30) and must NOT claim DRIFT; it exits DISTINCTLY
+# (code 3) NAMING TRANSPORT, never a bare exit 128 that reads as a harness fault.
+printf '999\n' >"$tmp/flaky-counter"
+rc=0
+( cd "$sc" && PATH="$fakebin:$PATH" FLAKY_COUNTER="$tmp/flaky-counter" \
+    FACTORY_FETCH_RETRIES=2 FACTORY_FETCH_BACKOFF=0 bash ./check-harness-drift.sh ) \
+    >"$tmp/out" 2>"$tmp/err" || rc=$?
+[ "$rc" -eq 3 ] || fail "T10: a sustained outage must exit 3 (TRANSPORT), got rc=$rc: $(cat "$tmp/err")"
+grep -q "TRANSPORT" "$tmp/err" || fail "T10: should name TRANSPORT: $(cat "$tmp/err")"
+grep -q "^check-harness-drift: OK" "$tmp/out" \
+  && fail "T10: must NOT green when the factory was unreachable: $(cat "$tmp/out")"
+grep -q "DRIFT:" "$tmp/err" "$tmp/out" \
+  && fail "T10: must NOT claim drift when it never read the factory: $(cat "$tmp/err")"
+pass=$((pass+1))
+
+# T11: FACTORY_REF may name a TAG (#209). Drift resolves it to its SHA and
+# surfaces both; the byte-comparison still keys on the SHA, so a tag pointing at
+# the in-sync pin is drift-clean. (This case uses the real local remote, not the
+# fakebin — a tag/branch-only file is fetched by name, then rev-parsed.)
+git -C "$factory_src" tag -a v-sync -m v-sync "$rev_a"
+printf 'echo two\n' >"$sc/two.sh"                 # rev_a content
+printf 'one.sh\ntwo.sh\n' >"$sc/FACTORY_MANIFEST"
+printf 'v-sync\n' >"$sc/FACTORY_REF"
+run "$tmp/out" "$tmp/err"
+[ "$rc" -eq 0 ] || fail "T11: a tag FACTORY_REF at the in-sync pin should exit 0: $(cat "$tmp/err")"
+grep -q "^check-harness-drift: OK" "$tmp/out" || fail "T11: a tag pin should be drift-clean: $(cat "$tmp/out")"
+grep -q "FACTORY_REF pin is tag v-sync (resolved $rev_a)" "$tmp/out" \
+  || fail "T11: should surface the tag resolved to its sha: $(cat "$tmp/out")"
+pass=$((pass+1))
+
+# T12: the two-line "<sha>\ntag=<tag>" form that `onboard.sh vendor <tag>`
+# writes — sha fetched directly, tag surfaced as the human label.
+printf '%s\ntag=v-sync\n' "$rev_a" >"$sc/FACTORY_REF"
+run "$tmp/out" "$tmp/err"
+[ "$rc" -eq 0 ] || fail "T12: two-line tag+sha FACTORY_REF should exit 0: $(cat "$tmp/err")"
+grep -q "^check-harness-drift: OK" "$tmp/out" || fail "T12: should be drift-clean: $(cat "$tmp/out")"
+grep -q "FACTORY_REF pin is tag v-sync (resolved $rev_a)" "$tmp/out" \
+  || fail "T12: should surface the recorded tag label: $(cat "$tmp/out")"
+pass=$((pass+1))
+
+# T13: HEAL_WORKDIR portability guard (#352). swarm-identity.sh is consumer-owned
+# (not in the manifest, so the byte-comparison never sees it), but a committed
+# literal `/home/<user>/...` HEAL_WORKDIR default dies on every pool host whose
+# runner home differs. With the vendored identity-lib.sh present, a byte-in-sync
+# copy whose swarm-identity.sh carries such a literal is a HARD drift failure.
+cp "$here/../identity-lib.sh" "$sc/identity-lib.sh"
+printf '%s\n' "$rev_a" >"$sc/FACTORY_REF"           # back to the in-sync plain-sha pin
+printf 'echo two\n' >"$sc/two.sh"; printf 'one.sh\ntwo.sh\n' >"$sc/FACTORY_MANIFEST"
+printf ': "${HEAL_WORKDIR:=/home/dev/swarm/Acme/widget}"\n' >"$sc/swarm-identity.sh"
+run "$tmp/out" "$tmp/err"
+[ "$rc" -eq 1 ] || fail "T13: a literal /home/ HEAL_WORKDIR must red the drift check: $(cat "$tmp/out" "$tmp/err")"
+grep -q "/home/dev/swarm/Acme/widget" "$tmp/err" || fail "T13: must name the offending value: $(cat "$tmp/err")"
+grep -q '#352' "$tmp/err" || fail "T13: must name the ticket: $(cat "$tmp/err")"
+pass=$((pass+1))
+
+# T14: the per-host `$HOME/...` form the generator writes is drift-clean.
+printf ': "${HEAL_WORKDIR:=$HOME/swarm/Acme/widget}"\n' >"$sc/swarm-identity.sh"
+run "$tmp/out" "$tmp/err"
+[ "$rc" -eq 0 ] || fail "T14: a \$HOME/ HEAL_WORKDIR should stay drift-clean: $(cat "$tmp/err")"
+grep -q "^check-harness-drift: OK" "$tmp/out" || fail "T14: should print OK: $(cat "$tmp/out")"
 pass=$((pass+1))
 
 echo "check-harness-drift: $pass passed"

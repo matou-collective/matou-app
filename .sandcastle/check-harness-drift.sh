@@ -23,13 +23,17 @@
 # No FACTORY_REF -> this repo has never vendored the factory core; nothing to
 # enforce, green (mirrors the old marker's absence-is-fine rule).
 #
-# Exit 0 in sync (or not applicable); 1 on drift.
+# Exit 0 in sync (or not applicable); 1 on drift; 3 when the factory could
+# not be reached (a TRANSPORT fault — drift was never read; see the fetch
+# retry posture below).
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"       # .sandcastle
 ref_file="$here/FACTORY_REF"
 manifest="$here/FACTORY_MANIFEST"
 : "${FACTORY_REPO:=https://git.matou.nz/Matou/dev-factory.git}"
+# shellcheck source=git-net-lib.sh
+. "$here/git-net-lib.sh"   # git_net (#401/#403) — the factory fetch/clone below is this gate's ONE live network call; route it through a HARD wall-clock ceiling so a wedged fetch cannot hang the pre-push drift gate (self-contained, no side effect beyond defining the function)
 
 # Scrub git's leaked hook environment (#129 / matou-app#232,#233). When this
 # script is reached from git-hooks/pre-push (gate 1, the #932 drift gate) it
@@ -56,8 +60,22 @@ if [ ! -f "$ref_file" ]; then
 fi
 [ -f "$manifest" ] || { echo "check-harness-drift: $ref_file exists but $manifest is missing." >&2; exit 1; }
 
-factory_ref="$(tr -d '[:space:]' <"$ref_file")"
-[ -n "$factory_ref" ] || { echo "check-harness-drift: $ref_file is empty." >&2; exit 1; }
+# FACTORY_REF may name a TAG (#209): `onboard.sh vendor <tag>` records the
+# resolved SHA on its own line plus a `tag=<tag>` line, so the pin stays
+# human-readable AND this byte-comparison still keys on the SHA, unchanged. A
+# legacy bare-SHA file parses the same way (sha found, no tag). A hand-written
+# tag/branch-only file carries no SHA — fetch it by name below, then rev-parse
+# the checkout for the resolved SHA. Either way `factory_ref` is the thing we
+# fetch and compare against (a SHA whenever one is recorded).
+factory_sha="$(grep -Eo '[0-9a-f]{40}' "$ref_file" | head -1 || true)"
+factory_tag="$(sed -n 's/^[[:space:]]*tag=//p' "$ref_file" | head -1 || true)"
+if [ -n "$factory_sha" ]; then
+  factory_ref="$factory_sha"
+else
+  factory_ref="$(tr -d '[:space:]' <"$ref_file")"
+  [ -n "$factory_ref" ] || { echo "check-harness-drift: $ref_file is empty." >&2; exit 1; }
+  [ -n "$factory_tag" ] || factory_tag="$factory_ref"
+fi
 
 # Fetch the pinned revision into a throwaway checkout — never a working tree
 # we share. Shallow fetch of the exact SHA; fall back to a full clone for
@@ -66,15 +84,56 @@ work="$(mktemp -d "${TMPDIR:-/tmp}/factory-drift.XXXXXX")"
 cleanup() { rm -rf "$work"; }
 trap cleanup EXIT
 
-if ! (
-  git init -q "$work" &&
-  git -C "$work" remote add origin "$FACTORY_REPO" &&
-  git -C "$work" fetch -q --depth 1 origin "$factory_ref" &&
-  git -C "$work" checkout -q FETCH_HEAD
-) 2>/dev/null; then
+# Transport posture (#1394 / GOTCHAS #217 — the git-transport half of #1359's
+# rule that "a probe that cannot reach the server has not obtained a verdict").
+# This fetch is the drift check's ONE live network call. A transient Forgejo
+# 5xx on it used to red the whole seam at stage one with a bare `exit 128` that
+# read as a harness/drift fault and burned a healer investigation on a fault
+# that was never in this repo (ci run 21982, 2026-09-11). Retry with
+# exponential backoff (each attempt bounded by git's own transport), matching
+# forgejo-lib.sh's #20 probe (#52/#1359): a momentary blip is ridden out. A
+# SUSTAINED outage still exhausts the attempts and reds — the factory was
+# unreachable, so drift was NEVER read, and a guard that could not reach the
+# code it guards must never be mistaken for a clean result (GOTCHAS #30) — but
+# it exits DISTINCTLY (code 3), NAMING TRANSPORT, never a bare exit 128 and
+# never a false "DRIFT".
+FACTORY_FETCH_RETRIES="${FACTORY_FETCH_RETRIES:-3}"
+FACTORY_FETCH_BACKOFF="${FACTORY_FETCH_BACKOFF:-2}"
+EX_TRANSPORT=3
+
+fetch_factory() { # fill a fresh "$work" from FACTORY_REPO@factory_ref; rc 0 on success
   rm -rf "$work"; work="$(mktemp -d "${TMPDIR:-/tmp}/factory-drift.XXXXXX")"
-  git clone -q "$FACTORY_REPO" "$work"
-  git -C "$work" checkout -q "$factory_ref"
+  if (
+    git init -q "$work" &&
+    git -C "$work" remote add origin "$FACTORY_REPO" &&
+    git_net -C "$work" fetch -q --depth 1 origin "$factory_ref" &&
+    git -C "$work" checkout -q FETCH_HEAD
+  ) 2>/dev/null; then
+    return 0
+  fi
+  # Some servers refuse by-SHA fetch; a full clone is the fallback.
+  rm -rf "$work"; work="$(mktemp -d "${TMPDIR:-/tmp}/factory-drift.XXXXXX")"
+  ( git_net clone -q "$FACTORY_REPO" "$work" && git -C "$work" checkout -q "$factory_ref" ) 2>/dev/null
+}
+
+attempt=1; delay="$FACTORY_FETCH_BACKOFF"
+until fetch_factory; do
+  if [ "$attempt" -ge "$FACTORY_FETCH_RETRIES" ]; then
+    echo "check-harness-drift: TRANSPORT — could not reach $FACTORY_REPO after $attempt attempt(s) to fetch $factory_ref; the factory was unreachable, so drift was NOT read here (a transport fault: not a hand-edited vendored file, and not a harness fault)." >&2
+    exit "$EX_TRANSPORT"
+  fi
+  sleep "$delay"
+  delay=$((delay * 2))
+  attempt=$((attempt + 1))
+done
+
+# Record both the tag (if the pin was named by one) and the SHA it resolved to
+# (#209): the byte-comparison keys on the SHA, but a human reading this output
+# sees the tag they pinned. When only a tag/branch was recorded, rev-parse the
+# checkout for the SHA now that the fetch has resolved it.
+[ -n "$factory_sha" ] || factory_sha="$(git -C "$work" rev-parse HEAD 2>/dev/null || true)"
+if [ -n "$factory_tag" ]; then
+  echo "check-harness-drift: FACTORY_REF pin is tag $factory_tag (resolved $factory_sha)."
 fi
 
 drift=0
@@ -98,6 +157,23 @@ while IFS= read -r name; do
     drift=1
   fi
 done <"$manifest"
+
+# HEAL_WORKDIR portability guard (#352), a HARD failure. swarm-identity.sh is
+# consumer-owned (vendor-excluded), so the byte-comparison above never sees it —
+# but a committed literal `/home/<user>/...` HEAL_WORKDIR default kills the
+# healer and the swarm/triage failure hooks on every pool host whose runner home
+# differs (healer.yml is runs-on: swarm, so the value is read on EVERY host). An
+# installer who measured one host can commit such a literal; this surfaces it on
+# every drift run, not only at first enrol. The shared guard lives in the
+# vendored identity-lib.sh (both arrive at the same pin); skip gracefully on a
+# pin that predates it.
+if [ -f "$here/identity-lib.sh" ] && [ -f "$here/swarm-identity.sh" ]; then
+  # shellcheck source=identity-lib.sh
+  . "$here/identity-lib.sh"
+  if command -v identity_check_heal_workdir >/dev/null 2>&1; then
+    identity_check_heal_workdir "$here/swarm-identity.sh" || drift=1
+  fi
+fi
 
 if [ "$drift" -ne 0 ]; then
   echo "check-harness-drift: FAILED — vendored factory copies drifted from $FACTORY_REPO@$factory_ref." >&2
@@ -126,7 +202,7 @@ fi
 # tag" (ADR 0180: "a product repo upgrades by bumping the ref"). Best-effort
 # extra fetch (the primary fetch above is shallow-by-SHA and may not carry
 # main); silently skipped if unreachable — this is a bonus note, not a check.
-git -C "$work" fetch -q origin main:refs/remotes/origin/main 2>/dev/null || true
+git_net -C "$work" fetch -q origin main:refs/remotes/origin/main 2>/dev/null || true
 if behind="$(git -C "$work" rev-list --count "$factory_ref"..origin/main 2>/dev/null)" && [ "${behind:-0}" -gt 0 ] 2>/dev/null; then
   echo "check-harness-drift: NOTE — FACTORY_REF is $behind commit(s) behind $FACTORY_REPO main. Bump it when convenient (not a failure)."
 fi

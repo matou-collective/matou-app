@@ -59,6 +59,11 @@ case "$url" in
     $want_code && { echo "${FAKE_CODE:-204}"; exit 0; }
     echo '{}'
     ;;
+  */issues/333)
+    # #283 forgejo_reopen_issue — PATCH state:open (-w → code); GET → a closed issue
+    $want_code && { echo "${REOPEN_CODE:-200}"; exit 0; }
+    echo '{"number":333,"state":"closed"}'
+    ;;
   */issues)
     echo '{"number": 555}'
     ;;
@@ -85,7 +90,28 @@ case "$url" in
     echo '{"number":101,"head":{"ref":"agent/issue-7"}}'
     ;;
   */repos/Matou/idss)   # repo-root GET — #20 write probe + #15 default_merge_style
+    # PROBE_FAILS_N: 5xx the first N calls (the #52 transient posture, GOTCHAS
+    # #217). The counter is a file so it survives the probe's retry subshells.
+    if [ -n "${PROBE_FAIL_COUNTER:-}" ]; then
+      n="$(cat "$PROBE_FAIL_COUNTER" 2>/dev/null || echo 0)"
+      if [ "$n" -lt "${PROBE_FAILS_N:-0}" ]; then
+        echo $((n + 1)) > "$PROBE_FAIL_COUNTER"
+        exit 22
+      fi
+    fi
     echo "{\"permissions\":{\"push\":${PROBE_PUSH:-true}},\"default_merge_style\":\"${MERGE_STYLE:-merge}\"}"
+    ;;
+  */retrytest*)
+    # #2048: fail GET_FAILS_N times (a transient 5xx), then succeed. The counter
+    # is a file so it survives forgejo_get's retry subshells, like the probe's.
+    if [ -n "${GET_FAIL_COUNTER:-}" ]; then
+      n="$(cat "$GET_FAIL_COUNTER" 2>/dev/null || echo 0)"
+      if [ "$n" -lt "${GET_FAILS_N:-0}" ]; then
+        echo $((n + 1)) > "$GET_FAIL_COUNTER"
+        exit 22
+      fi
+    fi
+    echo '{"ok":"yes"}'
     ;;
   *)
     echo "fake curl: unhandled url $url" >&2
@@ -228,6 +254,15 @@ code="$(CLOSE_CODE=200 forgejo_close_pr 7)"
 check "forgejo_close_pr returns the HTTP code" '[ "$code" = 200 ]'
 check "forgejo_close_pr PATCHes the PR endpoint" 'grep -q "PATCH .*/pulls/7$" "$CALLS_LOG"'
 
+# forgejo_reopen_issue (#283) — PATCH the issue state back to open, HTTP code
+# passthrough. The inverse of forgejo_close_pr: the false-green reconcile reopens
+# an issue a push-mode close closed when the host's later land rolled back.
+: > "$CALLS_LOG"; : > "$BODIES_LOG"
+code="$(REOPEN_CODE=200 forgejo_reopen_issue 333)"
+check "forgejo_reopen_issue returns the HTTP code" '[ "$code" = 200 ]'
+check "forgejo_reopen_issue PATCHes the issue endpoint" 'grep -q "PATCH .*/issues/333$" "$CALLS_LOG"'
+check "forgejo_reopen_issue body carries {state:open}" '[ "$(jq -r .state < "$BODIES_LOG")" = open ]'
+
 # forgejo_pr_combined_status (#15) — resolves the PR head sha, then GETs the
 # commit's combined status; the caller reads .state / .statuses[].context
 : > "$CALLS_LOG"
@@ -259,6 +294,27 @@ probe_out="$( ( export PROBE_PUSH=false; forgejo_issue_write_probe ) 2>&1 || tru
 check "issue-write probe names the missing write access" \
   'grep -q "no write access" <<<"$probe_out"'
 
+# GOTCHAS #217 (run 20865): preflight's ONE live network call fails CLOSED, so a
+# transient Forgejo 5xx used to red the whole tick as `preflight-red` — reported
+# as if the bot had lost its write access. Retry with backoff (list-ready-tasks'
+# #52 posture); a sustained outage still reds, but names TRANSPORT.
+export PROBE_FAIL_COUNTER="$tmp/probe-fails"
+export FORGEJO_PROBE_BACKOFF=0
+: > "$PROBE_FAIL_COUNTER"
+check "issue-write probe rides out a transient 5xx and still reads the permission" \
+  '( export PROBE_FAILS_N=2 PROBE_PUSH=true; echo 0 > "$PROBE_FAIL_COUNTER"; forgejo_issue_write_probe >/dev/null )'
+: > "$PROBE_FAIL_COUNTER"
+check "issue-write probe reds on a SUSTAINED outage" \
+  '! ( export PROBE_FAILS_N=99; echo 0 > "$PROBE_FAIL_COUNTER"; forgejo_issue_write_probe >/dev/null 2>&1 )'
+outage_out="$( ( export PROBE_FAILS_N=99; echo 0 > "$PROBE_FAIL_COUNTER"; forgejo_issue_write_probe ) 2>&1 || true )"
+check "a sustained outage is named TRANSPORT, never a permission verdict" \
+  'grep -q "TRANSPORT, not a permission verdict" <<<"$outage_out"'
+check "a sustained outage does NOT claim the bot lost write access" \
+  '! grep -q "no write access" <<<"$outage_out"'
+check "the probe actually retried before ruling" \
+  '[ "$(cat "$PROBE_FAIL_COUNTER")" -ge 3 ]'
+unset PROBE_FAIL_COUNTER FORGEJO_PROBE_BACKOFF
+
 # forgejo_label_applied_at (#99): the LATEST label-ADD timestamp from the issue
 # timeline, ignoring removes and earlier adds; empty for a label never added.
 timeline="$tmp/timeline.json"
@@ -286,7 +342,31 @@ check "label_applied_at is empty on an empty timeline" \
   '[ -z "$(TIMELINE_JSON=/dev/null forgejo_label_applied_at 42 ready-for-agent)" ]'
 
 # curl -f semantics: forgejo_get dies loud (rc != 0) on a real failure, never a silent empty success
-if forgejo_get "/fail/x" >/dev/null 2>&1; then fail=$((fail+1)); echo "FAIL: forgejo_get propagates curl's failure rc"; else pass=$((pass+1)); fi
+if FORGEJO_GET_BACKOFF=0 forgejo_get "/fail/x" >/dev/null 2>&1; then fail=$((fail+1)); echo "FAIL: forgejo_get propagates curl's failure rc"; else pass=$((pass+1)); fi
+
+# --- #2048: forgejo_get retries a transient GET; forgejo_post is NEVER retried --
+# The API half of #1411: the app-report triage stage makes ~11 sequential GETs, so
+# a sub-minute Forgejo blip used to red the tick with near-certainty. A GET is
+# idempotent and now rides out a blip with bounded backoff; a POST must NOT retry
+# (a retried comment/asset double-posts). FORGEJO_GET_BACKOFF=0 keeps this instant.
+export GET_FAIL_COUNTER="$tmp/get-fails"
+: > "$CALLS_LOG"; echo 0 > "$GET_FAIL_COUNTER"
+body="$(FORGEJO_GET_BACKOFF=0 GET_FAILS_N=2 forgejo_get "/retrytest")"
+check "forgejo_get rides out a transient GET (2 blips) and returns the body" '[ "$(jq -r .ok <<<"$body")" = yes ]'
+check "forgejo_get actually retried — 3 GET attempts logged for one call" \
+  '[ "$(grep -c "GET .*/retrytest" "$CALLS_LOG")" -eq 3 ]'
+: > "$CALLS_LOG"; echo 0 > "$GET_FAIL_COUNTER"
+if FORGEJO_GET_BACKOFF=0 GET_FAILS_N=99 forgejo_get "/retrytest" >/dev/null 2>&1; then
+  fail=$((fail+1)); echo "FAIL: forgejo_get must die loud on a SUSTAINED GET outage"
+else pass=$((pass+1)); fi
+check "forgejo_get stops after FORGEJO_GET_RETRIES (3) attempts on a sustained outage" \
+  '[ "$(grep -c "GET .*/retrytest" "$CALLS_LOG")" -eq 3 ]'
+unset GET_FAIL_COUNTER
+: > "$CALLS_LOG"
+if forgejo_post "/fail/x" "{}" >/dev/null 2>&1; then fail=$((fail+1)); echo "FAIL: forgejo_post should propagate the failure rc"; else pass=$((pass+1)); fi
+check "forgejo_post is attempted EXACTLY ONCE — a retried POST would double-post (#2048)" \
+  '[ "$(grep -c "POST .*/fail/x" "$CALLS_LOG")" -eq 1 ]'
+
 
 echo "forgejo-lib: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

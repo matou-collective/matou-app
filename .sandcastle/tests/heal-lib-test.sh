@@ -2,7 +2,7 @@
 # Offline tests for heal-lib.sh. Run: bash .sandcastle/tests/heal-lib-test.sh
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-export HEALER_STATE="$(mktemp -d)"
+HEALER_STATE="$(mktemp -d)"; export HEALER_STATE
 trap 'rm -rf "$HEALER_STATE"' EXIT
 . "$here/../heal-lib.sh"
 
@@ -256,6 +256,112 @@ JSON
 out="$(watchdog_detect "$wd_fixture")"
 [ "$out" = "$(printf 'custom\talways-red')" ] || fail "absent .workflow_id must fall back to the job name, got: $out"
 rm -f "$wd_fixture"
+pass=$((pass+1))
+
+# --- watchdog_run_url: the run's web URL for the workflow the detector keyed on
+# (#188). In watchdog mode there is no RUN_URL env, so heal.sh needs the suspect
+# run's own html_url to fetch its job logs; watchdog_run_url folds .workflow_id
+# the same way watchdog_detect does and returns the most-recent run's html_url. ---
+wd_url_fixture="$(mktemp)"
+cat > "$wd_url_fixture" <<'JSON'
+{"workflow_runs":[
+ {"name":"swarm (1)","workflow_id":"swarm.yml","status":"failure","run_number":200,"html_url":"https://git.example/O/R/actions/runs/200/jobs/0"},
+ {"name":"swarm (2)","workflow_id":"swarm.yml","status":"failure","run_number":200,"html_url":"https://git.example/O/R/actions/runs/200/jobs/1"},
+ {"name":"swarm (1)","workflow_id":"swarm.yml","status":"success","run_number":199,"html_url":"https://git.example/O/R/actions/runs/199/jobs/0"},
+ {"name":"seam","workflow_id":"ci.yml","status":"failure","run_number":14671,"html_url":"https://git.example/O/R/actions/runs/14671/jobs/0"}
+]}
+JSON
+# most-recent run (200) for the folded workflow 'swarm', NOT the older 199
+[ "$(watchdog_run_url "$wd_url_fixture" swarm)" = "https://git.example/O/R/actions/runs/200/jobs/0" ] \
+  || fail "watchdog_run_url must return the most recent run's html_url for the folded workflow, got: $(watchdog_run_url "$wd_url_fixture" swarm)"
+# a different workflow resolves to its own run via the folded .workflow_id
+[ "$(watchdog_run_url "$wd_url_fixture" ci)" = "https://git.example/O/R/actions/runs/14671/jobs/0" ] \
+  || fail "watchdog_run_url must fold .workflow_id (ci.yml -> ci), got: $(watchdog_run_url "$wd_url_fixture" ci)"
+# #304: the REAL /actions/tasks payload (the endpoint heal.sh fetches, since
+# /actions/runs does not scale — GOTCHAS 16) carries the web url as `.url`, NOT
+# `.html_url` — so the old html_url-only projection echoed empty for every
+# workflow here and #188 never fired in watchdog mode. A `url`-only row must
+# still resolve.
+cat > "$wd_url_fixture" <<'JSON'
+{"workflow_runs":[
+ {"name":"swarm (1)","workflow_id":"swarm.yml","status":"failure","run_number":24161,"url":"https://git.example/O/R/actions/runs/24161"},
+ {"name":"swarm (1)","workflow_id":"swarm.yml","status":"failure","run_number":24158,"url":"https://git.example/O/R/actions/runs/24158"}
+]}
+JSON
+[ "$(watchdog_run_url "$wd_url_fixture" swarm)" = "https://git.example/O/R/actions/runs/24161" ] \
+  || fail "watchdog_run_url must fall back to .url (the real actions/tasks shape, #304), got: $(watchdog_run_url "$wd_url_fixture" swarm)"
+# html_url still wins when a shape carries BOTH (keeps the older/foreign shape working)
+cat > "$wd_url_fixture" <<'JSON'
+{"workflow_runs":[
+ {"name":"swarm (1)","workflow_id":"swarm.yml","status":"failure","run_number":200,"url":"https://git.example/O/R/actions/runs/200","html_url":"https://git.example/O/R/actions/runs/200/web"}
+]}
+JSON
+[ "$(watchdog_run_url "$wd_url_fixture" swarm)" = "https://git.example/O/R/actions/runs/200/web" ] \
+  || fail "watchdog_run_url must prefer .html_url when a row carries both, got: $(watchdog_run_url "$wd_url_fixture" swarm)"
+# a payload with NEITHER url nor html_url (older/foreign shape) → empty, so the
+# caller notes the log was not fetched (AC4) rather than fetching a bogus URL
+cat > "$wd_url_fixture" <<'JSON'
+{"workflow_runs":[
+ {"name":"swarm (1)","workflow_id":"swarm.yml","status":"failure","run_number":200}
+]}
+JSON
+[ -z "$(watchdog_run_url "$wd_url_fixture" swarm)" ] \
+  || fail "watchdog_run_url must return empty when the payload carries no url at all, got: $(watchdog_run_url "$wd_url_fixture" swarm)"
+rm -f "$wd_url_fixture"
+pass=$((pass+1))
+
+# --- probe_api records curl's real outcome, not a blanket `timeout` (#1462) ---
+# A stub curl on PATH lets us drive the four shapes the old `curl -sf || echo
+# timeout` collapsed into one. The stub ignores its args and emits a fixed
+# `%{http_code} %{time_total}` line + exit code, exactly as curl's -w does.
+probe_tmp="$(mktemp -d)"; probe_bin="$probe_tmp/bin"; mkdir -p "$probe_bin"
+stub_curl() { # <http_code> <time_total> <exit>
+  cat > "$probe_bin/curl" <<STUB
+#!/usr/bin/env bash
+printf '%s %s' "$1" "$2"
+exit $3
+STUB
+  chmod +x "$probe_bin/curl"
+}
+run_probe() { PATH="$probe_bin:$PATH" probe_api "http://x/api" tok "$probe_tmp/out.txt"; }
+val() { sed -n "s/^$1=//p" "$probe_tmp/out.txt"; }
+
+# AC1 — a healthy instance: api_http=200, a real elapsed, curl exit 0.
+stub_curl 200 1.234 0; run_probe
+[ "$(val api_http)"      = "200"   ] || fail "AC1: api_http should be 200, got $(val api_http)"
+[ "$(val api_seconds)"   = "1.234" ] || fail "AC1: api_seconds should be the elapsed, got $(val api_seconds)"
+[ "$(val api_curl_exit)" = "0"     ] || fail "AC1: api_curl_exit should be 0, got $(val api_curl_exit)"
+pass=$((pass+1))
+
+# AC2 — a fast 401 is recorded as auth (http=401, exit=0), NOT as timeout.
+stub_curl 401 0.05 0; run_probe
+[ "$(val api_http)"      = "401" ] || fail "AC2: api_http should be 401, got $(val api_http)"
+[ "$(val api_curl_exit)" = "0"   ] || fail "AC2: a 401 is exit 0, got $(val api_curl_exit)"
+[ "$(val api_seconds)"  != "timeout" ] || fail "AC2: a 401 must NOT read as timeout"
+pass=$((pass+1))
+
+# AC3 — a genuine stall past --max-time: curl exit 28, api_seconds=timeout
+# (today's line preserved for existing parsers).
+stub_curl 000 35.0 28; run_probe
+[ "$(val api_curl_exit)" = "28"      ] || fail "AC3: a stall is curl exit 28, got $(val api_curl_exit)"
+[ "$(val api_seconds)"   = "timeout" ] || fail "AC3: a stall must preserve api_seconds=timeout"
+[ "$(val api_http)"      = "000"     ] || fail "AC3: a stall has no HTTP status (000), got $(val api_http)"
+pass=$((pass+1))
+
+# a DNS/connect failure (exit 7) is its own shape — http=000, exit=7, and NOT
+# labelled timeout (the ambiguity #1462 fixes: it is remote-unreachable, not a
+# stall the healer should read as latency).
+stub_curl 000 0.001 7; run_probe
+[ "$(val api_curl_exit)" = "7" ] || fail "connect failure should record curl exit 7, got $(val api_curl_exit)"
+[ "$(val api_seconds)"  != "timeout" ] || fail "a connect failure must NOT read as timeout"
+pass=$((pass+1))
+
+# AC4 — the watchdog's `sed -n 's/^api_seconds=//p'` read yields a usable value
+# on all three shapes: a number when healthy, a number for auth, the literal
+# `timeout` for a stall (the shape [ "$api_s" = "timeout" ] still keys on).
+stub_curl 200 2.5 0;  run_probe; [ -n "$(val api_seconds)" ] && [ "$(val api_seconds)" != "timeout" ] || fail "AC4: healthy api_seconds must parse to a number"
+stub_curl 000 35.0 28; run_probe; [ "$(val api_seconds)" = "timeout" ] || fail "AC4: a stall must still parse as the literal timeout"
+rm -rf "$probe_tmp"
 pass=$((pass+1))
 
 echo "heal-lib: $pass groups passed"

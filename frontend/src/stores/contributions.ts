@@ -12,17 +12,24 @@ import {
   acceptOffer as apiAcceptOffer,
   registerInterest as apiRegisterInterest,
   submitEvidence as apiSubmitEvidence,
+  saveEvidenceDraft as apiSaveEvidenceDraft,
   editEvidence as apiEditEvidence,
   submitReview as apiSubmitReview,
   signOffContribution as apiSignOff,
   rewardContribution as apiReward,
+  closeParentContribution as apiCloseParent,
   createChildContribution as apiCreateChild,
   approveSub as apiApproveSub,
+  promoteSubContribution as apiPromoteSub,
   archiveContribution as apiArchiveContrib,
+  restoreContribution as apiRestoreContrib,
   unassignContribution as apiUnassign,
+  reorderContributions as apiReorder,
+  moveContribution as apiMove,
   addContributionComment as apiAddComment,
   listContributionComments as apiListComments,
   type Contribution,
+  type SubContributionChoice,
   type ContributionComment,
   type CreateContributionRequest,
   type UpdateContributionRequest,
@@ -44,6 +51,15 @@ export const useContributionsStore = defineStore('contributions', () => {
   const currentContribution = ref<Contribution | null>(null);
   const isLoading = ref(false);
   const error = ref<string | null>(null);
+  // Timestamp of the last successful full-list fetch, used for the
+  // stale-while-revalidate guard below (#923).
+  const lastFetchedAt = ref(0);
+
+  // How long a cached list is treated as fresh enough to skip an on-return
+  // refetch entirely. Short enough that an explicit navigation still
+  // revalidates soon, but long enough that accepting a run of offers and
+  // bouncing back to the list doesn't refetch the whole set each time (#923).
+  const FRESH_TTL_MS = 30_000;
 
   const confirmedContributions = computed(() =>
     contributions.value.filter(c => c.status === 'confirmed'),
@@ -53,17 +69,41 @@ export const useContributionsStore = defineStore('contributions', () => {
     contributions.value.filter(c => c.status === 'assigned'),
   );
 
-  async function fetchContributions(params?: { project_id?: string; status?: string }) {
-    isLoading.value = true;
-    error.value = null;
+  async function fetchContributions(
+    params?: { project_id?: string; status?: string },
+    opts?: { force?: boolean },
+  ) {
+    const hasData = contributions.value.length > 0;
+    const fresh = Date.now() - lastFetchedAt.value < FRESH_TTL_MS;
+    // When we already hold a fresh, unfiltered list and the caller didn't force
+    // a reload, skip the fetch entirely so returning to the page is instant —
+    // e.g. after accepting an offer and navigating back (#923). In-place action
+    // patches (acceptOffer, etc.) keep the cached list correct meanwhile.
+    if (!opts?.force && !params && hasData && fresh) {
+      return;
+    }
+    // Stale-while-revalidate: with data already on screen, refresh in the
+    // background without flipping the blocking full-screen spinner, so the
+    // cached list stays visible instead of blanking out on every return (#923).
+    const foreground = !hasData;
+    if (foreground) {
+      isLoading.value = true;
+      error.value = null;
+    }
     try {
       const result = await apiList(params);
       contributions.value = result.contributions || [];
+      lastFetchedAt.value = Date.now();
+      error.value = null;
     } catch (e) {
-      error.value = e instanceof Error ? e.message : 'Failed to fetch contributions';
-      log.error('fetchContributions: %s', error.value);
+      const msg = e instanceof Error ? e.message : 'Failed to fetch contributions';
+      // Only surface the error when there's nothing cached to show; a failed
+      // background refresh keeps the existing list visible rather than
+      // replacing it with an error screen.
+      if (foreground) error.value = msg;
+      log.error('fetchContributions: %s', msg);
     } finally {
-      isLoading.value = false;
+      if (foreground) isLoading.value = false;
     }
   }
 
@@ -224,6 +264,18 @@ export const useContributionsStore = defineStore('contributions', () => {
     }
   }
 
+  async function saveEvidenceDraft(id: string, req: SubmitEvidenceRequest) {
+    error.value = null;
+    try {
+      const updated = await apiSaveEvidenceDraft(id, req);
+      _patch(updated);
+      return updated;
+    } catch (e) {
+      error.value = e instanceof Error ? e.message : 'Save evidence draft failed';
+      throw e;
+    }
+  }
+
   async function editEvidence(id: string, req: SubmitEvidenceRequest) {
     error.value = null;
     try {
@@ -276,6 +328,19 @@ export const useContributionsStore = defineStore('contributions', () => {
     }
   }
 
+  async function closeParent(id: string, reason: string) {
+    error.value = null;
+    try {
+      const proof = await signActionProof({ action: 'contribution_close', subject: id, value: 'rewarded' });
+      const updated = await apiCloseParent(id, reason, proof ?? undefined);
+      _patch(updated);
+      return updated;
+    } catch (e) {
+      error.value = e instanceof Error ? e.message : 'Close failed';
+      throw e;
+    }
+  }
+
   async function createChild(parentId: string, req: CreateContributionRequest) {
     error.value = null;
     try {
@@ -294,6 +359,14 @@ export const useContributionsStore = defineStore('contributions', () => {
     try {
       const updated = await apiApproveSub(id);
       _patch(updated);
+      // The sub-contribution status badge renders from the projects store's
+      // flat project-contributions list (compact milestone cards and the detail
+      // dialog's sub-list), not this store's `contributions`. Patch that
+      // collection with the authoritative response so the badge flips to
+      // confirmed/assigned at once, instead of waiting on the refetch (which can
+      // race a not-yet-consistent peer read) or the slow p2p event. See #910.
+      const { useProjectsStore } = await import('stores/projects');
+      useProjectsStore().patchContribution(updated);
       return updated;
     } catch (e) {
       error.value = e instanceof Error ? e.message : 'Approve sub-contribution failed';
@@ -301,10 +374,54 @@ export const useContributionsStore = defineStore('contributions', () => {
     }
   }
 
-  async function archive(id: string) {
+  /**
+   * Promote a sub-contribution to a top-level contribution in its parent
+   * chain's milestone. Patches the returned (now parent-less) contribution and
+   * drops it from its former parent's child list so views update immediately;
+   * the page also refetches the plan to pick up the milestone's new member.
+   */
+  async function promoteSub(id: string) {
     error.value = null;
     try {
-      await apiArchiveContrib(id);
+      const formerParentId = contributions.value.find(c => c.id === id)?.parent_contribution;
+      const updated = await apiPromoteSub(id);
+      if (formerParentId) {
+        const parentIdx = contributions.value.findIndex(c => c.id === formerParentId);
+        if (parentIdx >= 0) {
+          const parent = contributions.value[parentIdx];
+          if (parent?.child_contributions) {
+            contributions.value[parentIdx] = {
+              ...parent,
+              child_contributions: parent.child_contributions.filter(cid => cid !== id),
+            };
+          }
+        }
+      }
+      _patch(updated);
+      return updated;
+    } catch (e) {
+      error.value = e instanceof Error ? e.message : 'Promote sub-contribution failed';
+      throw e;
+    }
+  }
+
+  // Restoring returns the contribution (and its cascade-archived descendants)
+  // to the status it had before archiving; the server decides which status, so
+  // callers refetch rather than patch the local copy.
+  async function restore(id: string) {
+    error.value = null;
+    try {
+      await apiRestoreContrib(id);
+    } catch (e) {
+      error.value = e instanceof Error ? e.message : 'Restore failed';
+      throw e;
+    }
+  }
+
+  async function archive(id: string, subContributions?: SubContributionChoice) {
+    error.value = null;
+    try {
+      await apiArchiveContrib(id, subContributions);
       const idx = contributions.value.findIndex(c => c.id === id);
       if (idx >= 0) contributions.value[idx] = { ...contributions.value[idx], status: 'archived' };
       if (currentContribution.value?.id === id) {
@@ -328,6 +445,36 @@ export const useContributionsStore = defineStore('contributions', () => {
     }
   }
 
+  /**
+   * Reorder a sibling group. orderedIds is the full new order of one group's
+   * non-archived siblings (milestone top-level or one parent's children). The
+   * returned contributions carry their new sort_order, which we patch into the
+   * local list so views re-sort immediately.
+   */
+  async function reorder(orderedIds: string[]) {
+    error.value = null;
+    try {
+      const { contributions: updated } = await apiReorder(orderedIds);
+      for (const c of updated) _patch(c);
+      return updated;
+    } catch (e) {
+      error.value = e instanceof Error ? e.message : 'Reorder failed';
+      throw e;
+    }
+  }
+
+  async function move(id: string, milestoneId: string) {
+    error.value = null;
+    try {
+      const updated = await apiMove(id, milestoneId);
+      _patch(updated);
+      return updated;
+    } catch (e) {
+      error.value = e instanceof Error ? e.message : 'Move failed';
+      throw e;
+    }
+  }
+
   const commentsByContribution = ref<Record<string, ContributionComment[]>>({});
 
   async function fetchComments(contributionId: string) {
@@ -339,8 +486,14 @@ export const useContributionsStore = defineStore('contributions', () => {
     }
   }
 
-  async function addComment(contributionId: string, userId: string, userName: string, text: string) {
-    const comment = await apiAddComment(contributionId, userId, userName, text);
+  async function addComment(
+    contributionId: string,
+    userId: string,
+    userName: string,
+    text: string,
+    mentionedAids: string[] = [],
+  ) {
+    const comment = await apiAddComment(contributionId, userId, userName, text, mentionedAids);
     const existing = commentsByContribution.value[contributionId] ?? [];
     commentsByContribution.value[contributionId] = [...existing, comment];
     bumpCommentCount(contributionId);
@@ -399,14 +552,20 @@ export const useContributionsStore = defineStore('contributions', () => {
     acceptOffer,
     registerInterest,
     submitEvidence,
+    saveEvidenceDraft,
     editEvidence,
     review,
     signOff,
     reward,
+    closeParent,
     createChild,
     approveSub,
+    promoteSub,
     archive,
+    restore,
     unassign,
+    reorder,
+    move,
     commentsByContribution,
     fetchComments,
     addComment,

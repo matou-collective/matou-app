@@ -488,8 +488,13 @@ func (h *SpacesHandler) HandleCreateCommunity(w http.ResponseWriter, r *http.Req
 		sharedDef := types.SharedProfileType()
 		types.SetParticipationInterestsEnum(sharedDef, req.ParticipationInterests)
 		communityObjects, seedErr := h.seedSpace(ctx, communitySpaces.CommunitySpaceID, sharedDef, map[string]interface{}{
-			"aid":          req.AdminAID,
-			"displayName":  req.AdminName,
+			"aid":         req.AdminAID,
+			"displayName": req.AdminName,
+			// The founder is an approved member — seed the SharedProfile's
+			// required `status` so the profile is schema-complete and a later
+			// full-replace write (e.g. the name backfill, #903) is not rejected
+			// for a missing required field.
+			"status":       "approved",
 			"bio":          "",
 			"publicEmail":  req.AdminEmail,
 			"avatar":       req.AdminAvatar,

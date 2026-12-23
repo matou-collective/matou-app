@@ -161,7 +161,7 @@ func GetPermissionsForRole(role string) []string {
 		"Cultural Steward":   {"read", "comment", "vote", "propose", "moderate", "admin", "manage_cultural"},
 	}
 
-	if perms, ok := permissions[role]; ok {
+	if perms, ok := permissions[CanonicalRole(role)]; ok {
 		return perms
 	}
 	return []string{"read"}
@@ -183,10 +183,47 @@ func ValidRoles() []string {
 	}
 }
 
-// IsValidRole checks if a role is one of the 10 builtin membership roles.
+// IDSS membership roles (idss credschema.RoleOperator / RoleMember): an IDSS
+// community issues Membership with role "operator" (its steward) or "member".
+// They map onto the builtin roles — the steward onto the most-privileged one,
+// matching the frontend's IDSS_STEWARD_APP_ROLE (idss #1876, Ben 2026-09-25).
+const (
+	IDSSRoleOperator = "operator"
+	IDSSRoleMember   = "member"
+	// IDSSRoleAdministrator is the built-in Administrator credential's fixed slug
+	// (idss#1948, ADR 0311 §3.4). It replaces the legacy operator role on an IDSS
+	// backend and canonicalises to Founding Member, same as operator. Mirrors
+	// contributions.KERIRoleAdministrator (kept local to avoid an import cycle).
+	IDSSRoleAdministrator = "administrator"
+)
+
+// CanonicalRole maps an IDSS membership role onto its builtin role; any other
+// role is returned unchanged.
+func CanonicalRole(role string) string {
+	switch role {
+	case IDSSRoleOperator, IDSSRoleAdministrator:
+		// "operator" is the IDSS steward's legacy Membership role; "administrator"
+		// is the built-in Administrator credential's fixed slug that replaces it
+		// (idss#1948, ADR 0311 §3.4). Holding Administrator IS being matou-app's
+		// Founding Member, so the frontend syncs a held Administrator as role
+		// "administrator" (walletCredential.syncRoleForCredential) and the sync
+		// endpoint must accept it — otherwise ValidateCredential rejects it and
+		// the credential never reaches CredentialRoleLookup. It canonicalises to
+		// Founding Member exactly as the legacy operator role does, matching
+		// contributions.MapKERIRole("administrator").
+		return "Founding Member"
+	case IDSSRoleMember:
+		return "Member"
+	}
+	return role
+}
+
+// IsValidRole checks if a role is one of the 10 builtin membership roles, or an
+// IDSS membership role that maps onto one (CanonicalRole).
 // Custom roles defined in the community RolePolicy are validated separately
 // (api.isAssignableRole) — this function intentionally knows nothing of them.
 func IsValidRole(role string) bool {
+	role = CanonicalRole(role)
 	for _, r := range ValidRoles() {
 		if r == role {
 			return true

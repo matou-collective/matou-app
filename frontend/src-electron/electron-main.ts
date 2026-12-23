@@ -17,7 +17,9 @@ import crypto from 'crypto';
 // (produced by `npm run kit:apply` from coa-kit/kit.json). See Matou/coa ADR 0004.
 import { KIT, KIT_BUILD } from 'src/generated/kit';
 import { kitUserDataPath } from './kit-paths';
+import { buildDesktopEntry, schemeHandlerMimeType, quoteExecPath, pointStableLaunchPath } from './desktop-entry';
 import { resolveIdentityKey } from './identity-key';
+import { toggleWindowMaximize, isWindowMaximized } from './window-controls';
 
 // Using destructuring to access autoUpdater due to the CommonJS module of 'electron-updater'.
 // It is a workaround for ESM compatibility issues, see https://github.com/electron-userland/electron-builder/issues/7976.
@@ -39,8 +41,17 @@ app.setPath('userData', kitUserDataPath(app.getPath('appData'), KIT_BUILD));
 process.stdout?.on('error', () => {});
 process.stderr?.on('error', () => {});
 
-// Force WM_CLASS to the kit executable name so Linux DEs can match it to the
-// .desktop file (StartupWMClass, written in installDesktopIntegration).
+// Force the X11 WM_CLASS to the kit executable name so X11 DEs can match the
+// window to the .desktop file (StartupWMClass, written in
+// installDesktopIntegration). On native Wayland neither this switch nor
+// app.setDesktopName() below sets the xdg app_id — GNOME matches a Wayland
+// window to its .desktop by app_id, which Chromium fixes at startup (before
+// this main-process code runs) from CHROME_DESKTOP, derived from the packaged
+// package.json `desktopName`. That desktopName is pinned to
+// <executableName>.desktop via electron-builder `extraMetadata`
+// (kit-builder-config.ts) so the Wayland app_id equals the installed
+// .desktop and the community icon resolves (#617, #634). The calls below
+// remain the belt-and-braces X11 path.
 if (process.platform === 'linux') {
   app.commandLine.appendSwitch('class', KIT_BUILD.executableName);
   app.setDesktopName(`${KIT_BUILD.executableName}.desktop`);
@@ -114,6 +125,8 @@ if (!gotSingleInstanceLock) {
 } else {
   app.on('second-instance', (_event, argv) => {
     const url = deepLinkFromArgv(argv);
+    // Scheme + host only: the query carries a live sign-in challenge.
+    log.info(`[Electron] second-instance, deep link: ${url ? url.split('?')[0] : 'none'}`);
     if (url) deliverDeepLink(url);
     else if (mainWindow) {
       if (mainWindow.isMinimized()) mainWindow.restore();
@@ -123,13 +136,31 @@ if (!gotSingleInstanceLock) {
   });
 }
 
-// Auto-Updater setup. Only kits with a publish target (KIT_BUILD.updates) ship
-// an app-update.yml, so gate the updater on it — a community kit has none.
-const enableAutoUpdate = app.isPackaged && KIT_BUILD.updates;
+// Auto-Updater setup. Only kits with a publish target (KIT_BUILD.updates) ship an
+// app-update.yml. A Coa build's Mac app is unsigned and cannot apply an update, so it
+// never runs the updater — UpdateNoticeBanner tells the member instead.
+const enableAutoUpdate =
+  app.isPackaged && KIT_BUILD.updates && !(process.platform === 'darwin' && KIT.slug !== 'matou');
 
 autoUpdater.logger = log;
 autoUpdater.logger.transports.file.level = 'info';
 autoUpdater.autoDownload = true;
+
+/**
+ * Stable, version-free path the Linux launcher runs (#897). An app-maintained
+ * symlink here lets the `.desktop` `Exec=` name a path that does not change when
+ * an update renames the AppImage file. The basename is the kit executable name,
+ * so it is space-free; the home component may not be, hence `quoteExecPath`.
+ */
+function stableLaunchPath(): string {
+  return path.join(
+    app.getPath('home'),
+    '.local',
+    'share',
+    KIT_BUILD.executableName,
+    `${KIT_BUILD.executableName}.AppImage`,
+  );
+}
 
 /**
  * Install .desktop file and icons for Linux desktop integration.
@@ -141,19 +172,34 @@ function installDesktopIntegration(): void {
 
   const appsDir = path.join(app.getPath('home'), '.local', 'share', 'applications');
   const desktopFile = path.join(appsDir, `${KIT_BUILD.executableName}.desktop`);
+  const schemeMimeType = schemeHandlerMimeType(DEEP_LINK_SCHEME);
 
   // Find the AppImage path from the environment (set by AppImage runtime)
   const appImagePath = process.env.APPIMAGE;
   if (!appImagePath) return;
 
-  // Skip if already installed and pointing to the same AppImage
-  if (fs.existsSync(desktopFile)) {
-    const existing = fs.readFileSync(desktopFile, 'utf-8');
-    if (existing.includes(appImagePath)) return;
+  // Launch the app through a STABLE, version-free path rather than the versioned
+  // $APPIMAGE file name (#897 fault 1). An update swaps in a new versioned
+  // AppImage and deletes the old, so a launcher naming the old file is dead
+  // ("Program '…' not found in $PATH"). An app-maintained symlink keeps the
+  // launcher's Exec= path constant; refreshed on every launch (like the icons
+  // below) it retracks the current AppImage, and the updater's
+  // `appimage-filename-updated` handler (setupAutoUpdater) repoints it during an
+  // update applied on quit — the case where the app never relaunches to do it.
+  const launchPath = stableLaunchPath();
+  try {
+    fs.mkdirSync(path.dirname(launchPath), { recursive: true });
+    pointStableLaunchPath(launchPath, appImagePath);
+  } catch (err) {
+    log.warn('[Electron] could not maintain the stable AppImage launch symlink:', err);
   }
 
   // Install icons to ~/.local/share/icons/hicolor/
   const iconsBase = path.join(app.getPath('home'), '.local', 'share', 'icons', 'hicolor');
+  const iconPath = path.join(iconsBase, '256x256', 'apps', `${KIT_BUILD.executableName}.png`);
+
+  // Copy the icons on every launch: an update that changes the plate (#651)
+  // must replace the old pngs even when the .desktop entry is already right.
   const sizes = [16, 32, 48, 64, 128, 256, 512];
   for (const size of sizes) {
     const srcIcon = path.join(process.resourcesPath, 'icons', `${size}x${size}.png`);
@@ -163,23 +209,57 @@ function installDesktopIntegration(): void {
     fs.copyFileSync(srcIcon, path.join(destDir, `${KIT_BUILD.executableName}.png`));
   }
 
-  // Write .desktop file
+  // Skip if already installed with the exact current Exec= line, the
+  // scheme-handler MimeType line and the absolute icon path. Matching the exact
+  // Exec= line (not just the path) is what repairs an install made before this
+  // fix on next launch: an old quoted or versioned `Exec=` (#897 faults 1 & 2)
+  // differs from the stable, bare-when-safe line below, so the early return no
+  // longer keeps the broken entry. Same self-repair intent as #623 / #651.
+  const expectedExecLine = `Exec=${quoteExecPath(launchPath)} %U`;
+  if (fs.existsSync(desktopFile)) {
+    const existing = fs.readFileSync(desktopFile, 'utf-8');
+    if (existing.includes(expectedExecLine) && existing.includes(schemeMimeType) && existing.includes(`Icon=${iconPath}\n`)) return;
+  }
+
+  // Write .desktop file. The MimeType=x-scheme-handler/<scheme>; line is what
+  // makes the sign-in link's "open the app on this computer" (a matou:// link)
+  // resolve to us — app.setAsDefaultProtocolClient only takes effect on Linux
+  // once a registered .desktop declares the scheme (#623).
   fs.mkdirSync(appsDir, { recursive: true });
-  const desktopContent = `[Desktop Entry]
-Name=${KIT.brand.name}
-Exec="${appImagePath}" %U
-Terminal=false
-Type=Application
-Icon=${KIT_BUILD.executableName}
-StartupWMClass=${KIT_BUILD.executableName}
-Categories=Network;
-Comment=${KIT.brand.name} Community
-`;
+  const desktopContent = buildDesktopEntry({
+    name: KIT.brand.name,
+    executableName: KIT_BUILD.executableName,
+    execPath: launchPath,
+    scheme: DEEP_LINK_SCHEME,
+    iconPath,
+  });
   fs.writeFileSync(desktopFile, desktopContent, { mode: 0o755 });
   console.log('[Electron] Installed desktop integration:', desktopFile);
+
+  // Refresh the DE's MIME cache and set us as the default handler for the
+  // scheme. Both are best-effort: xdg-utils / desktop-file-utils may be absent
+  // on a minimal system, in which case the MimeType line above still lets the
+  // browser's "Open with" dialog find us. Logged, never fatal.
+  const desktopId = `${KIT_BUILD.executableName}.desktop`;
+  try {
+    execFileSync('update-desktop-database', [appsDir], { stdio: 'ignore' });
+  } catch (err) {
+    log.warn(`[Electron] update-desktop-database unavailable (install desktop-file-utils to auto-register the ${DEEP_LINK_SCHEME}:// handler):`, err);
+  }
+  try {
+    execFileSync('xdg-mime', ['default', desktopId, schemeMimeType], { stdio: 'ignore' });
+  } catch (err) {
+    log.warn(`[Electron] xdg-mime unavailable (install xdg-utils to auto-register the ${DEEP_LINK_SCHEME}:// handler):`, err);
+  }
 }
 
 let mainWindow: BrowserWindow | null = null;
+
+// Latch set once the auto-updater finishes downloading an update. The renderer
+// reads it on mount via the 'is-update-downloaded' handler, so the banner still
+// shows when the download completes before the window's app has mounted (the
+// one-shot 'update-downloaded' event would otherwise be sent to nobody). See #895.
+let updateDownloaded = false;
 let backendProcess: ChildProcess | null = null;
 let backendPort = 0;
 // Random per-launch token shared with the backend (via MATOU_API_TOKEN) and the
@@ -442,14 +522,12 @@ ipcMain.handle('get-api-token', () => apiToken);
 // Window control IPC handlers
 ipcMain.handle('window-minimize', () => mainWindow?.minimize());
 ipcMain.handle('window-maximize', () => {
-  if (mainWindow?.isMaximized()) {
-    mainWindow.unmaximize();
-  } else {
-    mainWindow?.maximize();
-  }
+  if (mainWindow) toggleWindowMaximize(mainWindow);
 });
 ipcMain.handle('window-close', () => mainWindow?.close());
-ipcMain.handle('window-is-maximized', () => mainWindow?.isMaximized() ?? false);
+ipcMain.handle('window-is-maximized', () =>
+  mainWindow ? isWindowMaximized(mainWindow) : false,
+);
 
 // --- Secure storage IPC handlers (OS-level encryption via safeStorage) ---
 const secureStorePath = path.join(app.getPath('userData'), 'matou-data', 'secure-store.json');
@@ -517,6 +595,10 @@ ipcMain.handle('install-update', () => {
   autoUpdater.quitAndInstall();
 });
 
+// The banner queries this on mount so a download that finished before the
+// renderer mounted still surfaces the banner (#895).
+ipcMain.handle('is-update-downloaded', () => updateDownloaded);
+
 // --- Notification IPC ---
 interface NotifyPayload {
   title: string;
@@ -573,7 +655,26 @@ function setupAutoUpdater(): void {
 
   autoUpdater.on('update-downloaded', () => {
     log.info('[Updater] Update downloaded, notifying renderer');
+    updateDownloaded = true;
     mainWindow?.webContents.send('update-downloaded');
+  });
+
+  // The AppImage updater renames the file to a new versioned name and deletes
+  // the old one during install (AppImageUpdater.doInstall), emitting this in our
+  // still-running process. Repoint the stable launch symlink to the new file NOW
+  // so the dock entry keeps working even when the update is applied on quit and
+  // the app never relaunches (APPIMAGE_EXIT_AFTER_INSTALL) to repair it itself —
+  // the exact chicken-and-egg of #897 fault 1. No-op off Linux.
+  autoUpdater.on('appimage-filename-updated', (newPath: string) => {
+    if (process.platform !== 'linux') return;
+    try {
+      const launchPath = stableLaunchPath();
+      fs.mkdirSync(path.dirname(launchPath), { recursive: true });
+      pointStableLaunchPath(launchPath, newPath);
+      log.info('[Updater] Repointed the stable launch path to the updated AppImage:', newPath);
+    } catch (err) {
+      log.warn('[Updater] could not repoint the stable launch path after update:', err);
+    }
   });
 
   autoUpdater.checkForUpdates();

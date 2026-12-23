@@ -26,6 +26,38 @@ export function formatDateTime(input: DateInput): string {
   return d ? d.toLocaleString() : '';
 }
 
+export interface RelativeWeeksOptions {
+  /** Verb prefix (e.g. "Applied", "Joined"). When set, output reads "Applied today". */
+  verb?: string;
+  /** Capitalise the today/yesterday words ("Today"/"Yesterday" vs "today"/"yesterday"). */
+  capitalize?: boolean;
+}
+
+/**
+ * Spelled-out relative label with a weeks band:
+ * "today" / "yesterday" / "3 days ago" / "1 week ago" / "2 weeks ago" /
+ * "May 2026" (≥30 days). The unit agrees with its count, so a single week
+ * reads "1 week ago", never the ungrammatical "1 weeks ago" (#905).
+ *
+ * The count is Math.floor(diffDays / 7) — conventional "N weeks ago"
+ * semantics. Shared by ProfileCard (verb-prefixed) and TypedDisplay
+ * (capitalised) so the pluralisation lives in one place.
+ */
+export function formatRelativeWeeks(input: DateInput, opts: RelativeWeeksOptions = {}): string {
+  const d = toDate(input);
+  if (!d) return '';
+  const prefix = opts.verb ? `${opts.verb} ` : '';
+  const diffDays = Math.floor((Date.now() - d.getTime()) / (1000 * 60 * 60 * 24));
+  if (diffDays === 0) return `${prefix}${opts.capitalize ? 'Today' : 'today'}`;
+  if (diffDays === 1) return `${prefix}${opts.capitalize ? 'Yesterday' : 'yesterday'}`;
+  if (diffDays < 7) return `${prefix}${diffDays} days ago`;
+  if (diffDays < 30) {
+    const weeks = Math.floor(diffDays / 7);
+    return `${prefix}${weeks} ${weeks === 1 ? 'week' : 'weeks'} ago`;
+  }
+  return `${prefix}${d.toLocaleDateString(undefined, { month: 'short', year: 'numeric' })}`;
+}
+
 /** "just now" / "5m ago" / "2h ago" / "3d ago" / locale date after 30 days. */
 export function formatRelative(input: DateInput): string {
   const d = toDate(input);

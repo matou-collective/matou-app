@@ -16,8 +16,6 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
-
 	"github.com/matou-dao/backend/internal/anystore"
 	"github.com/matou-dao/backend/internal/anysync"
 	"github.com/matou-dao/backend/internal/api"
@@ -317,11 +315,24 @@ func Start(ctx context.Context, opts Options) (*App, error) {
 	}
 
 	// Load additional space IDs from persisted identity
-	communityReadOnlySpaceID := ""
+	// The read-only space ID is resolved through readOnlyResolver (not read
+	// straight off the identity) so a stale persisted ID is healed from org
+	// config before anything captures it (#719). onReadOnlyHealed is bound to
+	// the space manager below, once it exists.
+	var onReadOnlyHealed func(spaceID string)
+	readOnlyResolver := newReadOnlySpaceResolver(readOnlySpaceSources{
+		identityID: userIdentity.GetCommunityReadOnlySpaceID,
+		orgID:      orgConfigHandler.GetReadOnlySpaceID,
+		exists:     anysyncClient.SpaceExists,
+		persist: func(spaceID string) error {
+			if onReadOnlyHealed != nil {
+				onReadOnlyHealed(spaceID)
+			}
+			return userIdentity.SetCommunityReadOnlySpaceID(spaceID)
+		},
+	})
+	communityReadOnlySpaceID := readOnlyResolver.Resolve()
 	adminSpaceID := ""
-	if userIdentity.GetCommunityReadOnlySpaceID() != "" {
-		communityReadOnlySpaceID = userIdentity.GetCommunityReadOnlySpaceID()
-	}
 	if userIdentity.GetAdminSpaceID() != "" {
 		adminSpaceID = userIdentity.GetAdminSpaceID()
 	}
@@ -339,18 +350,10 @@ func Start(ctx context.Context, opts Options) (*App, error) {
 		return orgConfigHandler.GetCommunitySpaceID()
 	}
 
-	// resolveCommunityReadOnlySpaceID resolves the read-only space ID live, with
-	// the same identity-then-org-config fallback shape as the community space ID.
-	// The read-only ID previously had no fallback: a stale or empty persisted
-	// value left every role/contribution lookup pointed at a dead space with no
-	// self-heal (issue #539). Falling back to shared org config lets a client
-	// recover the working ID.
-	resolveCommunityReadOnlySpaceID := func() string {
-		if id := userIdentity.GetCommunityReadOnlySpaceID(); id != "" {
-			return id
-		}
-		return orgConfigHandler.GetReadOnlySpaceID()
-	}
+	// resolveCommunityReadOnlySpaceID resolves the read-only space ID live (see
+	// readOnlySpaceResolver): identity first while reachable, otherwise org
+	// config, healing a stale persisted ID (#539, #719).
+	resolveCommunityReadOnlySpaceID := readOnlyResolver.Resolve
 
 	// Initialize space manager
 	_, _ = fmt.Fprintln(out, "Initializing space manager...")
@@ -361,6 +364,7 @@ func Start(ctx context.Context, opts Options) (*App, error) {
 		OrgAID:                   orgAID,
 	}, sdkClient.GetTreeManager())
 	spaceStore := anystore.NewSpaceStoreAdapter(store)
+	onReadOnlyHealed = spaceManager.SetCommunityReadOnlySpaceID
 
 	_, _ = fmt.Fprintf(out, "  Space manager initialized\n")
 	_, _ = fmt.Fprintf(out, "   Community Space ID: %s\n", communitySpaceID)
@@ -494,31 +498,7 @@ func Start(ctx context.Context, opts Options) (*App, error) {
 
 	// Wire up FreshTreeReader so the listener can rebuild trees with updated ACL keys
 	// when the cached tree was built before the joiner's InviteJoin was applied.
-	chatListener.SetFreshTreeReader(func(treeId string) (objecttree.ObjectTree, error) {
-		utm := spaceManager.TreeManager()
-		ctx := context.Background()
-
-		// Fast path: tree is already indexed.
-		if spaceID := utm.SpaceForTree(treeId); spaceID != "" {
-			return utm.BuildFreshTree(ctx, spaceID, treeId)
-		}
-
-		// Slow path: tree arrived via P2P sync between BuildSpaceIndex runs, so
-		// the index doesn't know about it. Re-index every known space, then
-		// look up again. If still missing, try each known space directly.
-		for _, sid := range utm.KnownSpaceIDs() {
-			_ = utm.BuildSpaceIndex(ctx, sid)
-		}
-		if spaceID := utm.SpaceForTree(treeId); spaceID != "" {
-			return utm.BuildFreshTree(ctx, spaceID, treeId)
-		}
-		for _, sid := range utm.KnownSpaceIDs() {
-			if tree, err := utm.BuildFreshTree(ctx, sid, treeId); err == nil {
-				return tree, nil
-			}
-		}
-		return nil, fmt.Errorf("no space found for tree %s (probed %d spaces)", treeId, len(utm.KnownSpaceIDs()))
-	})
+	chatListener.SetFreshTreeReader(spaceManager.TreeManager().FreshTreeForListener)
 
 	// Create API handlers
 	credHandler := api.NewCredentialsHandler(keriClient, store)
@@ -668,7 +648,17 @@ func Start(ctx context.Context, opts Options) (*App, error) {
 	orgConfigRoleLookup := api.NewOrgConfigAdminLookup(orgConfigHandler)
 	credentialRoleLookup := api.NewCredentialRoleLookup(store)
 	identityRoleLookup := api.NewIdentityRoleLookup(userIdentity)
-	roleLookup := api.NewCompositeRoleLookup(profileRoleLookup, orgConfigRoleLookup, credentialRoleLookup, identityRoleLookup)
+	// Resolve the profile role and the holder's own role credentials together
+	// as a union so a received role credential (e.g. Operations Steward) takes
+	// effect even while the synced CommunityProfile still mirrors the old role
+	// (#739). The union is additive, so an admin-set profile role can never be
+	// downgraded by a credential; the trailing org-config/identity lookups stay
+	// as admin backstops.
+	roleLookup := api.NewCompositeRoleLookup(
+		api.NewUnionRoleLookup(profileRoleLookup, credentialRoleLookup),
+		orgConfigRoleLookup,
+		identityRoleLookup,
+	)
 
 	// Signed-challenge authentication (issue #18): make X-User-AID trustworthy.
 	// The backend resolves an AID's current signing keys read-only from KERIA's

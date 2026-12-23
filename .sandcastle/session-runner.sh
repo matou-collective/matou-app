@@ -7,8 +7,9 @@
 # reads only ready-for-agent).
 #
 # One tick: kill switch → lock → limit park → pick the first workable ticket
-# (priority first, then oldest; skip no-triage/deferred/agent-blocked/
-# agent-working/blocked-by-open-deps/cooling-down) → claim with agent-working
+# (priority first, then oldest; skip deferred/agent-blocked/agent-working/
+# blocked-by-open-deps/cooling-down — NOT no-triage, which only keeps triage
+# automation off a ticket and never parks one that carries a ready label, #390) → claim with agent-working
 # → run ONE headless claude session against a DEDICATED checkout → judge the
 # outcome by the ticket itself (closed or no longer ready-for-session =
 # advanced). Two unadvanced attempts escalate: agent-blocked + a ticket
@@ -28,6 +29,19 @@
 # is picked ONLY by a host it names (no marker = any host, so nothing existing
 # changes). Skipped at pick time, so a wrong-host skip burns no attempt.
 # SESSION_RUNNER_HOST=<name> overrides the name this host answers to.
+#
+# The fleet dispatcher (ADR 0010): when the dispatcher allocates session work, it
+# OFFERS this host one ticket and the host's offer waiter (session-offer-wait.sh)
+# runs this script with SESSION_RUNNER_OFFER=<n>. The tick then works that ticket
+# or nothing — and every rule below still applies to it: this host KEEPS THE VETO.
+# A refusal is written to SESSION_RUNNER_DECLINE_FILE as one line
+# `<scope> <retry-after-seconds> <reason>` (scope = ticket | repo | host), which
+# the waiter sends back so the dispatcher stops offering it here for that long.
+# A plain cron tick (no offer) on a host the dispatcher is allocating session work
+# for — a fresh acknowledgement says so — does its housekeeping (self-refresh,
+# stale-claim sweep) and then stands down instead of picking; with no such
+# acknowledgement it picks for itself exactly as before, so stopping the
+# dispatcher changes nothing here but the latency.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -47,15 +61,34 @@ if [ -z "${SESSION_RUNNER_NO_STAMP:-}" ]; then
 fi
 SESSION_RUNNER_PROMPT_FILE="${SESSION_RUNNER_PROMPT_FILE:-$here/session-runner-prompt.md}"
 
+# ── offered by the fleet dispatcher (ADR 0010) ───────────────────────────────
+# An offer names ONE ticket number; anything else is not an offer and is ignored
+# loudly (never worked as "any ticket"). sr_decline records why this host will
+# not take the offered ticket — a no-op on a plain cron tick, so every call site
+# below costs an un-offered tick nothing.
+SESSION_RUNNER_OFFER="${SESSION_RUNNER_OFFER:-}"
+SESSION_RUNNER_DECLINE_FILE="${SESSION_RUNNER_DECLINE_FILE:-}"
+case "$SESSION_RUNNER_OFFER" in
+  ''|*[!0-9]*) [ -z "$SESSION_RUNNER_OFFER" ] || { echo "session-runner: SESSION_RUNNER_OFFER='$SESSION_RUNNER_OFFER' is not a ticket number — refusing to run"; exit 2; } ;;
+esac
+sr_decline() { # <scope: ticket|repo|host> <retry-after-seconds> <reason>
+  [ -n "$SESSION_RUNNER_OFFER" ] && [ -n "$SESSION_RUNNER_DECLINE_FILE" ] || return 0
+  printf '%s %s %s\n' "$1" "$2" "$3" >"$SESSION_RUNNER_DECLINE_FILE" 2>/dev/null || true
+}
+
 # ── kill switch: before any API call ─────────────────────────────────────────
 SESSION_RUNNER_OFF_FILE="${SESSION_RUNNER_OFF_FILE:-$here/session-runner.off}"
 if [ "${SESSION_RUNNER:-1}" = "0" ] || [ -f "$SESSION_RUNNER_OFF_FILE" ]; then
   echo "session-runner: kill switch is on — quiet tick"
+  sr_decline repo 1800 "the session-runner kill switch is on for this repo"
   exit 0
 fi
 
 # shellcheck source=limit-lib.sh
 . "$here/limit-lib.sh"
+# shellcheck source=git-net-lib.sh
+. "$here/git-net-lib.sh"       # git_net_guard (#393): a stall timeout on every git network call below — a silent forge fails the call instead of hanging the tick
+git_net_guard
 # shellcheck source=session-host-lib.sh
 . "$here/session-host-lib.sh"  # host affinity for the queue (#89): session_host_marker/_match/_self — pure, no network.
 # shellcheck source=model-lib.sh
@@ -72,6 +105,14 @@ if [ -z "${FORGEJO_TOKEN:-}" ] && [ -f "$here/.env" ]; then . "$here/.env"; fi
 . "$here/identity-lib.sh"     # identity_require — the contract seam (#31)
 # shellcheck source=swarm-identity.sh
 . "${SWARM_IDENTITY_FILE:-$here/swarm-identity.sh}"   # FORGEJO_API / REPO_SLUG — this repo's identity (ADR 0180 / #571)
+# shellcheck source=landing-lib.sh
+. "$here/landing-lib.sh"      # landing_mode_for (#164) — how a ticket lands: push or pr. Sources forgejo-lib.sh + policy-lib.sh (both guarded, safe beside the model-lib.sh source above). No side effects beyond defining functions.
+# Load the repo's LANDING policy so landing_mode_for below honours a pr-DEFAULT
+# repo, not just the per-ticket `landing-pr` label (idss ADR 0267). SWARM_POLICY_FILE
+# is the same TEST-only seam list-ready-tasks.sh uses; unset in production, so this
+# reads the consumer's real swarm-policy.sh and defaults LANDING=push (byte-identical
+# to before in a push repo, where only a labelled ticket resolves to pr).
+policy_load "${SWARM_POLICY_FILE:-}"
 # Host state is REPO-SCOPED (#35, ADR 0004 point 6). Two enrolled repos on one
 # host must not share a lock (a host-global lock let one repo's in-flight
 # session absorb every OTHER repo's tick for a whole SESSION_RUNNER_TIMEOUT with
@@ -176,12 +217,17 @@ session_runner_alarm() {
 if ! id_err="$(identity_require 2>&1)"; then
   echo "session-runner: $id_err" >&2
   session_runner_alarm "$id_err"
+  sr_decline repo 3600 "identity layer does not satisfy the harness contract"
   exit 2
 fi
 
 # ── one at a time: a session in flight absorbs this tick ─────────────────────
 exec 9>"$SESSION_RUNNER_LOCK"
-if ! flock -n 9; then echo "session-runner: session in flight — tick absorbed"; exit 0; fi
+if ! flock -n 9; then
+  echo "session-runner: session in flight — tick absorbed"
+  sr_decline repo 300 "a session for this repo is already in flight on this host"
+  exit 0
+fi
 
 # ── belt: one live session per CHECKOUT (#78, GOTCHAS 25) ────────────────────
 # The outer lock above is keyed by slug; this one is keyed by the checkout, so a
@@ -195,8 +241,66 @@ if ! flock -n 9; then echo "session-runner: session in flight — tick absorbed"
 exec {sr_owner_fd}>"$SESSION_RUNNER_OWNER_LOCK"
 if ! flock -n "$sr_owner_fd"; then
   echo "session-runner: another live session owns the checkout — tick absorbed"
+  sr_decline repo 300 "another live session owns this repo's session checkout"
   exit 0
 fi
+
+# ── self-refresh BEFORE the pick (#319) ──────────────────────────────────────
+# The dedicated checkout's fetch/reset used to run only AFTER a ticket was picked
+# (the clone+reset block was down by the session). A script version that SKIPS
+# every queued ticket therefore never picked, never reset, and so never replaced
+# itself: a behaviour change to the pick/skip rules could not reach a host whose
+# queue was all skip-tickets — exactly the case #302 was built for, and hosts ran
+# a week-old runner because of it. Refresh the checkout to origin/main HERE, on
+# EVERY tick that holds the owner lock, not only a picking one. If THIS entrypoint
+# changed, re-exec the fresh copy so the new rules apply THIS tick, not next cron.
+#
+# Held under the per-checkout owner lock taken just above, so no live session's
+# tree is reset mid-flight (GOTCHAS 25 / #78 — an owned-checkout tick absorbed
+# above and never reaches here). The whole refresh is a FUNCTION so bash parses
+# its body — the reset and the re-exec decision — into memory BEFORE `git reset
+# --hard` can rewrite this very file on disk: were these lines read from the file
+# after the reset, a changed entrypoint would corrupt what bash reads next. If
+# the file is unchanged the reset leaves its bytes identical and the rest of the
+# script reads safely; if it changed we exec the fresh copy and never read more
+# of the rewritten file. (A ROOT change still reaches the factory's own vendored
+# self-copy only on a human re-vendor — GOTCHAS 4 — but a dedicated SESSION
+# checkout tracking origin/main is meant to refresh, which is the whole point.)
+sr_entry="${BASH_SOURCE[0]}"
+sr_entry_hash="$( { sha1sum "$sr_entry" 2>/dev/null || true; } | awk '{print $1}')"
+sr_self_refresh() { # "$@" — forwarded to the re-exec'd fresh runner
+  if [ ! -d "$SESSION_RUNNER_CHECKOUT/.git" ]; then
+    git_net clone -q "$SESSION_RUNNER_REPO" "$SESSION_RUNNER_CHECKOUT" \
+      || { echo "session-runner: clone failed — quiet tick"; return 0; }
+  fi
+  git_net -C "$SESSION_RUNNER_CHECKOUT" fetch -q origin || true
+  git -C "$SESSION_RUNNER_CHECKOUT" reset -q --hard origin/main || true
+  git -C "$SESSION_RUNNER_CHECKOUT" clean -qfd || true
+  # Wire the factory pre-push drift gate into this real (non-sandbox) checkout so
+  # a session that edits a factory-vendored file (FACTORY_MANIFEST, ADR 0180) is
+  # blocked BEFORE the push, not by a red seam on main (idss #932, GOTCHAS 79).
+  # Same knob the sandbox sets in main.mts. Best-effort: a config hiccup must not
+  # fail the tick.
+  git -C "$SESSION_RUNNER_CHECKOUT" config core.hooksPath .sandcastle/git-hooks || true
+  [ -z "${SESSION_RUNNER_REEXECED:-}" ] || return 0   # already a re-exec — never loop
+  local canon="$SESSION_RUNNER_CHECKOUT/.sandcastle/session-runner.sh" fresh
+  [ -f "$canon" ] || return 0                         # no vendored copy to re-exec (test/odd layout)
+  fresh="$( { sha1sum "$canon" 2>/dev/null || true; } | awk '{print $1}')"
+  [ -n "$fresh" ] && [ "$fresh" != "$sr_entry_hash" ] || return 0   # unchanged → keep running this process
+  echo "session-runner: the entrypoint changed on refresh — re-execing the fresh runner before the pick (#319)"
+  export SESSION_RUNNER_REEXECED=1
+  # Drop the locks THIS process holds so the fresh exec re-acquires them cleanly.
+  # exec inherits these fds AND their flocks; the fresh runner opens a NEW fd for
+  # the owner lock, and flock conflicts across two open descriptions of one file
+  # in the same process — so without closing them first the re-exec would
+  # self-block on its own inherited owner lock and absorb the tick. The locks are
+  # non-blocking, so the microsecond gap is harmless (a racing peer just absorbs
+  # its own tick).
+  exec 9>&- || true
+  eval "exec ${sr_owner_fd}>&-" || true
+  exec bash "$canon" "$@"
+}
+sr_self_refresh "$@"
 
 # ── join the host capacity pool: a live session-runner session runs a
 #    headless claude call exactly like a swarm/triage worker, so it now
@@ -206,6 +310,22 @@ fi
 #    SESSION_RUNNER_LOCK already covers — process exit releases both fds.
 # shellcheck source=host-capacity-lib.sh
 . "$here/host-capacity-lib.sh"
+# The slot report + the dispatcher's acknowledgement (ADR 0009 / ADR 0010). A
+# harness copy that predates the session lane has no session half; guard the
+# call so this script still runs beside an older lib during a pin bump.
+# shellcheck source=fleet-slot-report-lib.sh
+[ -f "$here/fleet-slot-report-lib.sh" ] && . "$here/fleet-slot-report-lib.sh"
+# Stand down (ADR 0010 decision 5): a plain cron tick on a host the dispatcher is
+# allocating session work for takes NO slot and makes NO pick — it would only
+# race the dispatcher for a slot the dispatcher has already counted. It still
+# runs the housekeeping below (the limit sweep, the stale-claim sweep). An
+# offered tick, and the manual SESSION_RUNNER_PICK knob, are never stood down.
+sr_stand_down=0
+if [ -z "$SESSION_RUNNER_OFFER" ] && [ -z "${SESSION_RUNNER_PICK:-}" ] \
+   && command -v fleet_slot_report_session_acked_fresh >/dev/null 2>&1 \
+   && fleet_slot_report_session_acked_fresh; then
+  sr_stand_down=1
+fi
 # Drive reservation (#663 producer / #664 consumer): a waiting rehearsal drive
 # needs EVERY host lock at once and yields the instant one is busy, so it loses
 # to anything that claims in the gap — unboundedly. Stand down BEFORE taking a
@@ -215,15 +335,19 @@ fi
 # is session-runner's OWN (not the drive's) — its */10 cadence differs from
 # swarm's and triage's, so each consumer tracks its own streak (#664).
 SESSION_RUNNER_DRIVE_DEFER_COUNT="${SESSION_RUNNER_DRIVE_DEFER_COUNT:-$SESSION_RUNNER_TMP/matou-session-runner-$sr_slug-drive-defer-count}"
-if host_capacity_drive_wanted; then
-  n="$(host_capacity_consumer_defer_bump "$SESSION_RUNNER_DRIVE_DEFER_COUNT")"
-  echo "session-runner: a rehearsal drive has reserved host capacity (#663) — deferring to a ready drive — skipped $n consecutive tick(s)"
-  exit 0
-fi
-host_capacity_consumer_defer_reset "$SESSION_RUNNER_DRIVE_DEFER_COUNT"
-if ! host_capacity_acquire_heavy; then
-  echo "session-runner: host capacity pool exhausted — tick absorbed"
-  exit 0
+if [ "$sr_stand_down" = 0 ]; then
+  if host_capacity_drive_wanted; then
+    n="$(host_capacity_consumer_defer_bump "$SESSION_RUNNER_DRIVE_DEFER_COUNT")"
+    echo "session-runner: a rehearsal drive has reserved host capacity (#663) — deferring to a ready drive — skipped $n consecutive tick(s)"
+    sr_decline host 300 "a rehearsal drive has reserved this host's capacity"
+    exit 0
+  fi
+  host_capacity_consumer_defer_reset "$SESSION_RUNNER_DRIVE_DEFER_COUNT"
+  if ! host_capacity_acquire_heavy; then
+    echo "session-runner: host capacity pool exhausted — tick absorbed"
+    sr_decline host 60 "no free heavy slot on this host (both taken since the last slot report)"
+    exit 0
+  fi
 fi
 
 # ── the host-global limit guard every claude caller rides (#253/#510) ────────
@@ -232,18 +356,25 @@ fi
 claude_limit_sweep
 if claude_limit_parked; then
   echo "session-runner: host is limit-parked — quiet tick"
+  sr_decline host 900 "this host is parked on the Claude usage limit"
   exit 0
 fi
 
 # ── label ids, LOUD on a missing label (never guess an id) ───────────────────
 labels_json="$(api "$FORGEJO_API/labels?limit=50")" \
-  || { echo "session-runner: cannot read labels — quiet tick"; exit 0; }
+  || { echo "session-runner: cannot read labels — quiet tick"; sr_decline repo 120 "this host could not read the repo's labels"; exit 0; }
 label_id() {
   jq -er --arg n "$1" '.[] | select(.name == $n) | .id' <<<"$labels_json" \
     || { echo "session-runner: label '$1' missing on the repo" >&2; return 1; }
 }
 aw_id="$(label_id agent-working)"
 ab_id="$(label_id agent-blocked)"
+# ready-for-session's id — the runner drops it from a pr-mode ticket once its PR is
+# open (#302), so a drained-by-PR ticket leaves the session lane (the Floor/Board
+# Session column) instead of being re-picked every tick. Present by construction
+# (the queue read below filters on this very label), so label_id resolves it; a
+# repo somehow missing it fails loud here exactly like the two above.
+rfs_id="$(label_id ready-for-session)"
 
 # This host's name (pure, no network) — needed by the stale-claim sweep below to
 # attribute and clean THIS host's own cross-host claim markers (#125), and reused
@@ -285,6 +416,13 @@ session_runner_escalate() {
 # the two-failure escalation still fires on genuine repeat deaths.
 SESSION_RUNNER_STALE_SLACK="${SESSION_RUNNER_STALE_SLACK:-300}"
 stale_after=$(( SESSION_RUNNER_TIMEOUT + SESSION_RUNNER_STALE_SLACK ))
+# Claim TTL for the cross-host arbitration below (#1412): a `swarm-claim` comment
+# older than this is a TOMBSTONE, not a live contender. A session is bounded by
+# SESSION_RUNNER_TIMEOUT, so a claim that has outlived timeout+slack cannot be a
+# running session — the same ceiling this stale agent-working sweep already uses
+# to prove a claim dead, reused so a dead peer's lingering claim on a
+# ready-for-session ticket (which no sweep visits) cannot outrank a live claim.
+SESSION_RUNNER_CLAIM_TTL="${SESSION_RUNNER_CLAIM_TTL:-$stale_after}"
 sweep_queue="$(api "$FORGEJO_API/issues?state=open&type=issues&labels=ready-for-session&limit=50")" || sweep_queue=""
 if [ -n "$sweep_queue" ]; then
   sweep_now="$(date +%s)"
@@ -312,24 +450,43 @@ if [ -n "$sweep_queue" ]; then
   done
 fi
 
+# ── stood down: the dispatcher allocates this host's session work ────────────
+if [ "$sr_stand_down" = 1 ]; then
+  echo "session-runner: the fleet dispatcher allocates this host's session work (fresh acknowledgement, ADR 0010) — tick stands down after housekeeping"
+  exit 0
+fi
+
 # ── pick: priority first, then oldest; hard filters in jq, per-ticket checks
 #    (deps, cooldown, fail cap) in the loop ────────────────────────────────────
 if [ -n "${SESSION_RUNNER_PICK:-}" ]; then
   candidates="$SESSION_RUNNER_PICK"
 else
   queue="$(api "$FORGEJO_API/issues?state=open&type=issues&labels=ready-for-session&limit=50")" \
-    || { echo "session-runner: cannot read the queue — quiet tick"; exit 0; }
+    || { echo "session-runner: cannot read the queue — quiet tick"; sr_decline repo 120 "this host could not read the session queue"; exit 0; }
   candidates="$(jq -r --arg drive "$REHEARSAL_DRIVE_ISSUE" '
     [ .[]
       | select(.state == "open")
       | select( (.number | tostring) != $drive )
-      | select( ([.labels[].name] | index("no-triage"))     == null )
       | select( ([.labels[].name] | index("deferred"))      == null )
       | select( ([.labels[].name] | index("agent-blocked")) == null )
       | select( ([.labels[].name] | index("agent-working")) == null )
     ]
     | sort_by((if ([.labels[].name] | index("priority")) != null then 0 else 1 end), .number)
     | .[].number' <<<"$queue")"
+  # An offered tick (ADR 0010) works the OFFERED ticket or nothing. It must still
+  # be a candidate by this host's own read of the queue — the same label filter
+  # as any tick — so a ticket relabelled since the dispatcher read it is declined,
+  # never worked on the dispatcher's word.
+  if [ -n "$SESSION_RUNNER_OFFER" ]; then
+    if grep -qx "$SESSION_RUNNER_OFFER" <<<"$candidates"; then
+      candidates="$SESSION_RUNNER_OFFER"
+      echo "session-runner: offered #$SESSION_RUNNER_OFFER by the fleet dispatcher (ADR 0010)"
+    else
+      echo "session-runner: offered #$SESSION_RUNNER_OFFER is not workable by this host's read of the queue — declined"
+      sr_decline ticket 600 "not in this host's workable session queue (relabelled, claimed or closed since it was offered)"
+      candidates=""
+    fi
+  fi
 fi
 
 # sr_issue_body <n> — the ticket's body, from the queue read we already hold
@@ -357,27 +514,64 @@ for n in $candidates; do
   sr_want="$(session_host_marker "$(sr_issue_body "$n")")"
   if ! session_host_match "$sr_want" "$sr_host"; then
     echo "session-runner: #$n is declared for host(s) '$sr_want' — this host is '$sr_host'; skipped (not an attempt, #89)"
+    sr_decline ticket 21600 "the ticket is declared for host(s) '$sr_want' (session-host marker)"
     continue
   fi
   # cooling down after a failed attempt? (mtime-fresh attempt marker)
   am="$SESSION_RUNNER_STATE/attempt-$n"
   if [ "$SESSION_RUNNER_COOLDOWN" -gt 0 ] && [ -f "$am" ] \
      && [ $(( $(date +%s) - $(stat -c %Y "$am") )) -le "$SESSION_RUNNER_COOLDOWN" ]; then
-    echo "session-runner: #$n cooling down — skipped"; continue
+    echo "session-runner: #$n cooling down — skipped"
+    sr_decline ticket "$(( SESSION_RUNNER_COOLDOWN - ( $(date +%s) - $(stat -c %Y "$am") ) ))" "cooling down after an attempt on this host that did not advance it"
+    continue
   fi
   # already escalated? (belt to agent-blocked's braces)
   if [ -f "$SESSION_RUNNER_STATE/fail-$n" ] && [ "$(cat "$SESSION_RUNNER_STATE/fail-$n")" -ge 2 ]; then
-    echo "session-runner: #$n failed twice — escalated, skipped"; continue
+    echo "session-runner: #$n failed twice — escalated, skipped"
+    sr_decline ticket 86400 "two attempts on this host did not advance it (escalated)"
+    continue
+  fi
+  # how the ticket lands (#164): push or pr. #302 lets the session WORK a pr-mode
+  # ticket — the prompt branches on the mode resolved here, opening the ticket's PR
+  # through the rail (land-pr.sh) instead of pushing main, so pr-default repos drain
+  # without a human opening each PR by hand. landing_mode_for resolves BOTH the
+  # per-ticket `landing-pr` label and a pr-DEFAULT repo. Only the UNRESOLVABLE case
+  # stays a skip: #165's fail-CLOSED posture (an unreadable ticket, or an
+  # off-allowlist landing-* label) must never risk landing a ticket the wrong way,
+  # so it is skipped — not this runner's ticket, NOT a failed attempt (no claim/
+  # attempt marker/fail-$n) — rather than guessed.
+  if ! sr_landing="$(landing_mode_for "$n" 2>/dev/null)"; then
+    echo "session-runner: #$n — cannot resolve how it lands; skipped rather than risk landing it the wrong way (#165/#302, not an attempt)"
+    sr_decline ticket 1800 "this host cannot resolve how the ticket lands (push or pr)"
+    continue
+  fi
+  if [ "$sr_landing" = pr ]; then
+    # Already handed to review? A pr-mode ticket with an OPEN agent PR is past the
+    # session's job (a human merges it), so it does not belong in the session
+    # queue. Drop ready-for-session — it leaves the Session lane and is never
+    # re-picked — and skip it, not an attempt. This also self-heals a session
+    # SIGKILLed after it opened the PR but before the outcome path could unqueue
+    # it, so no second full session is ever spent reopening the same PR.
+    if sr_existing_pr="$(landing_open_pr_for "$n" 2>/dev/null)" && [ -n "$sr_existing_pr" ]; then
+      echo "session-runner: #$n already has an open PR (#$sr_existing_pr) — handed to review; dropping ready-for-session, skipped (#302, not an attempt)"
+      api -X DELETE "$FORGEJO_API/issues/$n/labels/$rfs_id" >/dev/null 2>&1 || true
+      sr_decline ticket 3600 "the ticket already has an open pull request (handed to review)"
+      continue
+    fi
   fi
   open_deps="$(api "$FORGEJO_API/issues/$n/dependencies?limit=50" \
     | jq '[.[] | select(.state == "open")] | length')" \
-    || { echo "session-runner: #$n dependency check failed — skipped (never run on an unverified frontier)"; continue; }
-  [ "$open_deps" = "0" ] || { echo "session-runner: #$n blocked by $open_deps open issue(s) — skipped"; continue; }
+    || { echo "session-runner: #$n dependency check failed — skipped (never run on an unverified frontier)"; sr_decline ticket 120 "this host could not read the ticket's dependencies"; continue; }
+  [ "$open_deps" = "0" ] || { echo "session-runner: #$n blocked by $open_deps open issue(s) — skipped"; sr_decline ticket 300 "blocked by $open_deps open issue(s)"; continue; }
   pick="$n"; break
 done
 [ -n "$pick" ] || { echo "session-runner: nothing workable in the session queue — quiet tick"; exit 0; }
+# An offered ticket that got this far is being taken: drop anything a skipped
+# sibling wrote (there is none on an offered tick, but the file must not carry a
+# stale refusal of a ticket this host goes on to claim).
+[ -z "$SESSION_RUNNER_DECLINE_FILE" ] || : >"$SESSION_RUNNER_DECLINE_FILE" 2>/dev/null || true
 
-issue="$(api "$FORGEJO_API/issues/$pick")" || { echo "session-runner: cannot read #$pick — quiet tick"; exit 0; }
+issue="$(api "$FORGEJO_API/issues/$pick")" || { echo "session-runner: cannot read #$pick — quiet tick"; sr_decline ticket 120 "this host could not read the ticket"; exit 0; }
 title="$(jq -r '.title' <<<"$issue")"
 body="$(jq -r '.body' <<<"$issue")"
 echo "session-runner: picked #$pick — $title"
@@ -422,6 +616,13 @@ sr_on_exit() {
   # other cleanup.
   host_capacity_holder_clear_held 2>/dev/null || true
   [ "$session_recorded" = 1 ] || return 0
+  # A session that ends WITHOUT reaching the release above (a limit park, a
+  # trapped signal) still frees its slot now: release it and say so, so the
+  # dispatcher does not carry a dead session until the host's next tick.
+  if [ -n "${HOST_CAPACITY_HELD_SLOT:-}" ]; then
+    host_capacity_release_heavy 2>/dev/null || true
+    command -v fleet_slot_report_emit >/dev/null 2>&1 && fleet_slot_report_emit end >/dev/null 2>&1 || true
+  fi
   local now reason
   now="$(date +%s)"
   reason="${sr_verdict:-died-in:session}"
@@ -440,7 +641,7 @@ trap 'sr_on_signal SIGINT 130' INT
 jq -n --argjson l "$aw_id" '{labels: [$l]}' \
   | api -X POST -H 'Content-Type: application/json' -d @- \
       "$FORGEJO_API/issues/$pick/labels" >/dev/null \
-  || { echo "session-runner: could not claim #$pick — quiet tick"; exit 0; }
+  || { echo "session-runner: could not claim #$pick — quiet tick"; sr_decline ticket 120 "this host could not post its claim on the ticket"; exit 0; }
 claimed=1
 
 # ── cross-host claim arbitration (#125): before the expensive checkout+session ─
@@ -460,18 +661,38 @@ claimed=1
 # the swarm run population. This shrinks the race to one round-trip; it is not a
 # distributed CAS (unavailable over Forgejo labels — the swarm's own protocol
 # carries the same residual non-atomicity), matching the swarm's bound.
-sr_claim_id="$(claim_post "$pick" "$sr_host" "$$" 2>/dev/null || true)"
+# The 4th argument marks this as a SESSION claim with its own ttl (#348): run=
+# here is a pid, so the swarm janitor must age the claim, never look the pid up
+# among swarm runs — it used to sweep a live session's claim on its second pass,
+# and a second host then started a full session on the same ticket.
+sr_claim_id="$(claim_post "$pick" "$sr_host" "$$" "$SESSION_RUNNER_CLAIM_TTL" 2>/dev/null || true)"
 if [ -n "$sr_claim_id" ] && [ "$sr_claim_id" != null ]; then
-  # Alive-set = every run present in the ticket's claim comments, so a peer
-  # session-runner's marker still counts as live and the lowest id wins.
-  sr_alive="$(_claim_comments "$pick" 2>/dev/null | awk 'NF>1{print $2}' \
-    | jq -Rn '[inputs | tonumber]' 2>/dev/null || echo '[]')"
+  # Alive-set = every run whose claim comment is YOUNGER than the claim TTL
+  # (#1412). Counting EVERY present claim as live — as this did — let one dead
+  # peer's lingering `swarm-claim` comment (a TOMBSTONE: no sweep reaps it once
+  # the ticket is back to ready-for-session, since janitor_sweep and the #63
+  # stale-claim sweep both only visit agent-working) outrank every future live
+  # claim by its lower comment id, forever (#1373 sat ready-for-session for an
+  # hour). TTL-expiring the tombstone drops it from the set, so claim_won skips
+  # it and a live claim can win; a genuinely live peer's claim is fresh and still
+  # wins the race. Our own just-posted claim is fresh by construction and, either
+  # way, short-circuits claim_won by id. A forge blip building the set falls back
+  # to '[]' (claim_won then rests on the own-id short-circuit), never a wedge.
+  sr_alive="$(claim_fresh_runs "$pick" "$SESSION_RUNNER_CLAIM_TTL" 2>/dev/null || echo '[]')"
   if ! claim_won "$pick" "$sr_claim_id" "${sr_alive:-[]}"; then
     echo "session-runner: #$pick — a peer host's claim outranks ours (#125); standing down before the session (a lost race is not a failed attempt)"
+    sr_decline ticket 600 "a peer host's claim on the ticket outranks this host's"
     release_claim
     exit 0
   fi
   echo "session-runner: #$pick — won the cross-host claim ($sr_claim_id); proceeding (#125)"
+  # Re-assert agent-working now the claim comment exists (#348). The label went
+  # on a few seconds BEFORE the claim was posted, and in that gap a swarm
+  # janitor pass sees a label with no claim behind it and removes it as an
+  # orphan. The POST is additive and idempotent; best-effort, never a wedge.
+  jq -n --argjson l "$aw_id" '{labels: [$l]}' \
+    | api -X POST -H 'Content-Type: application/json' -d @- \
+        "$FORGEJO_API/issues/$pick/labels" >/dev/null 2>&1 || true
 else
   # claim_post failed (a forge blip): can't arbitrate, so fall back to today's
   # behaviour and run — the rare unarbitrated race is the pre-#125 status quo,
@@ -482,18 +703,11 @@ else
 fi
 
 # ── dedicated checkout (NEVER the shared swarm checkout — peers work there) ──
-if [ ! -d "$SESSION_RUNNER_CHECKOUT/.git" ]; then
-  git clone -q "$SESSION_RUNNER_REPO" "$SESSION_RUNNER_CHECKOUT" \
-    || { echo "session-runner: clone failed — releasing claim, quiet tick"; exit 0; }
-fi
-git -C "$SESSION_RUNNER_CHECKOUT" fetch -q origin || true
-git -C "$SESSION_RUNNER_CHECKOUT" reset -q --hard origin/main || true
-git -C "$SESSION_RUNNER_CHECKOUT" clean -qfd || true
-# Wire the factory pre-push drift gate into this real (non-sandbox) checkout so a
-# session that edits a factory-vendored file (FACTORY_MANIFEST, ADR 0180) is
-# blocked BEFORE the push, not by a red seam on main (idss #932). Same knob the
-# sandbox sets in main.mts. Best-effort: a config hiccup must not fail the tick.
-git -C "$SESSION_RUNNER_CHECKOUT" config core.hooksPath .sandcastle/git-hooks || true
+# The clone + fetch + reset --hard origin/main + clean + core.hooksPath wiring now
+# runs in sr_self_refresh at the TOP of the tick (#319), under the same per-
+# checkout owner lock, so the checkout is already at origin/main here — whether or
+# not this tick picked a ticket. A tick that reaches this point won the claim and
+# is about to run the session against that already-refreshed tree.
 
 # ── the session: one headless claude, riding the #510 failover ───────────────
 # Stamp the factory git identity (#19) so the session's commits carry
@@ -512,9 +726,26 @@ touch "$SESSION_RUNNER_STATE/attempt-$pick"
 # monitor reads <slot>.holder to show what each slot is busy with — a session
 # writes no swarm.db run row, so without this it is invisible there.
 host_capacity_holder_write "${HOST_CAPACITY_HELD_SLOT:-}" session "$pick" "$REPO_SLUG" session-runner
+# Tell the fleet dispatcher this slot is now taken by a session (ADR 0009 ruling
+# A's `take` moment, ADR 0010): without it the dispatcher learns of a session
+# only at the host's next two-minute tick and can offer the slot away meanwhile.
+# Best-effort and silent with no dispatcher declared — it never fails a tick.
+# ONLY under a DECLARED host name (SWARM_HOST or HOST_NAME, the registry's name):
+# a session cron line sets neither on every host, and the report's fallback — the
+# machine's own hostname — is not the name the fleet knows the host by, so a
+# report sent under it shows the dispatcher a host that does not exist, with
+# free slots it would dispatch swarm work to. No declared name = no report; the
+# host's own queue tick reports this slot within its cadence, as it always did.
+sr_slot_report() {
+  [ -n "${SWARM_HOST:-${HOST_NAME:-}}" ] || return 0
+  command -v fleet_slot_report_emit >/dev/null 2>&1 && fleet_slot_report_emit "$1" >/dev/null 2>&1 || true
+}
+sr_slot_report take
 prompt="$(cat "$SESSION_RUNNER_PROMPT_FILE")
 
 Ticket #$pick: $title
+
+Landing mode for this ticket (resolved by the runner): $sr_landing
 
 $body"
 claude_select_token
@@ -531,7 +762,11 @@ claude_select_token
 # #81 gap where a session's real account budget was invisible to the Usage tab.
 sr_run_db_id="session-$sr_slug-$(date +%s)-$$"
 sr_started="$(date +%s)"
-swarmdb_run_start "$sr_run_db_id" "$REPO_SLUG" session "$sr_started"
+# The executing host (#202), stamped on the run row so spend groups per-device
+# (`spend-by --group …,host`). SWARM_HOST is the pool-claim name; `hostname` the
+# bare-host fallback — the same formula run-swarm.sh uses.
+sr_host="${SWARM_HOST:-$(hostname 2>/dev/null || echo unknown)}"
+swarmdb_run_start "$sr_run_db_id" "$REPO_SLUG" session "$sr_started" "$sr_host"
 swarmdb proc-open --run "$sr_run_db_id" --kind session --ref "$$" \
   --command "session-runner #$pick — $title" --started "$sr_started"
 swarmdb attempt --run "$sr_run_db_id" --issue "$pick" --started "$sr_started"
@@ -555,6 +790,7 @@ while :; do
       continue
     fi
     claude_limit_park
+    sr_decline host 900 "this host hit the Claude usage limit and parked"
     sr_verdict="limit-parked"   # not a ticket failure; the run row records why the session ended without advancing
     echo "session-runner: Claude usage limit — parked the host; #$pick is untouched (not a failure)"
     notify ":hourglass_flowing_sand: **session-runner parked — Claude limit** while holding #$pick; claim released, the ticket re-queues after the window."
@@ -583,12 +819,27 @@ fi
 # reaches here — every yield/absorb/limit-park path exited above — so this is
 # one nudge per session end, none on a yielded or absorbed tick.
 host_capacity_release_heavy
+sr_slot_report end   # the freed slot, in seconds rather than at the next tick (ADR 0010)
 session_runner_nudge
 
 # ── outcome: the ticket itself is the verdict ────────────────────────────────
 after="$(api "$FORGEJO_API/issues/$pick")" || after=""
 state_after="$(jq -r '.state // "unknown"' <<<"$after")"
 still_session="$(jq -r '[.labels[].name] | index("ready-for-session") != null' <<<"$after" 2>/dev/null || echo true)"
+# pr-mode (#302): the session lands through a pull request a HUMAN merges — it does
+# NOT close the ticket (close-report leaves it open) and need not relabel. An OPEN
+# agent PR for this ticket IS the advance: the work is handed to review. Recognise
+# it, drop ready-for-session so the drained ticket leaves the session lane (never
+# re-picked), and fall into the advanced path below. A push-mode ticket is judged
+# exactly as before (closed, or ready-for-session already gone). Guarded on the
+# push outcomes so a pr ticket the session DID close/relabel is not double-handled.
+if [ "$sr_landing" = pr ] && [ "$state_after" != closed ] && [ "$still_session" != false ]; then
+  if sr_opened_pr="$(landing_open_pr_for "$pick" 2>/dev/null)" && [ -n "$sr_opened_pr" ]; then
+    echo "session-runner: #$pick — opened PR #$sr_opened_pr; dropping ready-for-session (handed to review, #302)"
+    api -X DELETE "$FORGEJO_API/issues/$pick/labels/$rfs_id" >/dev/null 2>&1 || true
+    still_session=false
+  fi
+fi
 if [ "$state_after" = "closed" ] || [ "$still_session" = "false" ]; then
   echo "session-runner: #$pick outcome: advanced (state=$state_after, ready-for-session=$still_session)"
   rm -f "$SESSION_RUNNER_STATE/fail-$pick"
