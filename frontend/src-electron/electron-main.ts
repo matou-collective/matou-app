@@ -18,6 +18,7 @@ import crypto from 'crypto';
 import { KIT, KIT_BUILD } from 'src/generated/kit';
 import { kitUserDataPath } from './kit-paths';
 import { buildDesktopEntry, schemeHandlerMimeType, quoteExecPath, pointStableLaunchPath } from './desktop-entry';
+import { findHandoff, handoffRegisterDir, selfLaunchTarget, writeHandoffRecord } from './signin-handoff';
 import { resolveIdentityKey } from './identity-key';
 import { toggleWindowMaximize, isWindowMaximized } from './window-controls';
 
@@ -108,11 +109,91 @@ function deliverDeepLink(url: string): void {
   }
 }
 
+// --- Sign-in hand-off (#893 follow-up) ---
+// Every kit claims the one `matou://` scheme, so the OS may open THIS app for a
+// sign-in link that is another community's. If another installed community app
+// serves the link's door, start that app with the link instead of handling it
+// here (signin-handoff.ts). Returns true when the link was handed on.
+function handOffSigninLink(url: string): boolean {
+  let found: ReturnType<typeof findHandoff>;
+  try {
+    found = findHandoff({
+      dir: handoffRegisterDir(app.getPath('appData')),
+      selfId: KIT_BUILD.executableName,
+      platform: process.platform,
+      url,
+      scheme: DEEP_LINK_SCHEME,
+    });
+  } catch (err) {
+    log.warn('[Handoff] register lookup failed:', err);
+    return false;
+  }
+  if (!found) return false;
+  try {
+    // Do not leak this AppImage's runtime variables into the other app: its own
+    // AppImage runtime sets them, and a stale $APPIMAGE would make that app
+    // write its launcher for the wrong file.
+    const env = { ...process.env };
+    for (const key of ['APPIMAGE', 'APPDIR', 'ARGV0', 'OWD']) delete env[key];
+    const child = spawn(found.command, found.args, { detached: true, stdio: 'ignore', env });
+    child.on('error', (err) => log.warn(`[Handoff] could not start ${found.record.id}:`, err));
+    child.unref();
+  } catch (err) {
+    log.warn(`[Handoff] could not start ${found.record.id}:`, err);
+    return false;
+  }
+  // The app id only: the link carries a live sign-in challenge.
+  log.info(`[Handoff] sign-in link handed to ${found.record.id}`);
+  return true;
+}
+
+// A link that arrived before this app had started anything (no window, backend
+// not started) and was handed on: there is nothing for this app to show, so it
+// quits instead of opening beside the app the link was for.
+let quitAfterHandoff = false;
+let startupBegun = false;
+
+/** Hand the link on if it is another installed app's; otherwise deliver it here. */
+function routeDeepLink(url: string): void {
+  if (handOffSigninLink(url)) {
+    if (!startupBegun) quitAfterHandoff = true;
+    return;
+  }
+  deliverDeepLink(url);
+}
+
+// The renderer tells us the community's sign-in address once it has the
+// community descriptor; record it so other community apps can hand our links to
+// us. Packaged builds only — a dev run must not register a script path.
+ipcMain.handle('register-signin-door', (_event, door: unknown): boolean => {
+  if (!app.isPackaged || typeof door !== 'string' || !/^https:\/\//i.test(door.trim())) return false;
+  const target = selfLaunchTarget({
+    platform: process.platform,
+    execPath: process.execPath,
+    appImagePath: process.env.APPIMAGE,
+    stableLaunchPath: process.env.APPIMAGE ? stableLaunchPath() : undefined,
+  });
+  if (!target) return false;
+  try {
+    writeHandoffRecord(handoffRegisterDir(app.getPath('appData')), {
+      id: KIT_BUILD.executableName,
+      name: KIT.brand.name,
+      door,
+      platform: process.platform,
+      ...target,
+    });
+    return true;
+  } catch (err) {
+    log.warn('[Handoff] could not record this app in the register:', err);
+    return false;
+  }
+});
+
 // macOS delivers the link through open-url (both cold start and already-running).
 // Registered before whenReady so a cold-start link is not missed.
 app.on('open-url', (event, url) => {
   event.preventDefault();
-  deliverDeepLink(url);
+  routeDeepLink(url);
 });
 
 // A single instance owns the scheme: on Windows/Linux the OS launches a second
@@ -127,7 +208,7 @@ if (!gotSingleInstanceLock) {
     const url = deepLinkFromArgv(argv);
     // Scheme + host only: the query carries a live sign-in challenge.
     log.info(`[Electron] second-instance, deep link: ${url ? url.split('?')[0] : 'none'}`);
-    if (url) deliverDeepLink(url);
+    if (url) routeDeepLink(url);
     else if (mainWindow) {
       if (mainWindow.isMinimized()) mainWindow.restore();
       mainWindow.show();
@@ -688,7 +769,18 @@ if (gotSingleInstanceLock) {
     setupAutoUpdater();
     // Windows/Linux carry a cold-start deep link in the launch argv.
     const initialDeepLink = deepLinkFromArgv(process.argv);
-    if (initialDeepLink) pendingDeepLink = initialDeepLink;
+    if (initialDeepLink) {
+      // Another community's sign-in link, and that community's app is installed:
+      // it has been started with the link, so this app does not open at all.
+      if (handOffSigninLink(initialDeepLink)) quitAfterHandoff = true;
+      else pendingDeepLink = initialDeepLink;
+    }
+    // (macOS: a cold-start open-url that was handed on set this before ready.)
+    if (quitAfterHandoff) {
+      app.quit();
+      return;
+    }
+    startupBegun = true;
     try {
       await startBackend();
       createWindow();

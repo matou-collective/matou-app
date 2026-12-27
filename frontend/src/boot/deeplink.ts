@@ -9,9 +9,15 @@
  */
 
 import { boot } from 'quasar/wrappers';
-import { setDeepLinkRouter, ensureDeepLinkListeners } from 'src/composables/useDeepLink';
+import {
+  setDeepLinkRouter,
+  ensureDeepLinkListeners,
+  registerHomeDoorForHandoff,
+} from 'src/composables/useDeepLink';
 
 export default boot(({ router }) => {
   setDeepLinkRouter(router);
   ensureDeepLinkListeners();
+  // Desktop: record this community's sign-in address for the hand-off register.
+  void registerHomeDoorForHandoff();
 });

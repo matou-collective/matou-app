@@ -8,6 +8,7 @@ interface ElectronAPI {
   notify(payload: { title: string; body: string; data?: Record<string, string> }): void;
   onNotificationClicked(callback: (data: Record<string, string>) => void): void;
   onDeepLink(callback: (url: string) => void): void;
+  registerSigninDoor?(door: string): Promise<boolean>;
 }
 
 interface Window {
