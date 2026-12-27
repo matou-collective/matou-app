@@ -39,6 +39,9 @@ function catalogueVerbPath(slug: string, verb: string): string {
 export function catalogueRenamePath(slug: string): string {
   return catalogueVerbPath(slug, 'rename');
 }
+export function catalogueDescribePath(slug: string): string {
+  return catalogueVerbPath(slug, 'describe');
+}
 export function catalogueAppearancePath(slug: string): string {
   return catalogueVerbPath(slug, 'appearance');
 }
@@ -185,14 +188,26 @@ export interface CatalogueUpdate {
  * issuances only (ADR 0311 d.4) — this writes the catalogue record, never an
  * issued ACDC.
  *
- * KNOWN GAP: the gateway serves no route that edits a definition's description
- * or criteria after create, so a change to either is NOT sent — posting them to
- * rename would be silently dropped, and a description-only edit would post an
- * empty name. They stay on {@link CatalogueUpdate} for the day a route lands.
+ * The description and criteria are NOT part of a rename: they ride their own
+ * route — see {@link buildDescribePayload}.
  */
 export function buildRenamePayload(update: CatalogueUpdate): Record<string, unknown> | null {
   if (update.displayName === undefined) return null;
   return { name: update.displayName.trim() };
+}
+
+/**
+ * Build the body for the **describe** route — idss
+ * `keriawire.DescribeCredentialRequest`: `{description?, criteria?}`, keyed by
+ * `{slug}` in the route path. Only a field the update touches is sent (the
+ * gateway leaves an absent field as it is); an empty string clears it. Returns
+ * `null` when the update touches neither, so the caller skips the post.
+ */
+export function buildDescribePayload(update: CatalogueUpdate): Record<string, unknown> | null {
+  const payload: Record<string, unknown> = {};
+  if (update.description !== undefined) payload.description = update.description.trim();
+  if (update.criteria !== undefined) payload.criteria = update.criteria.trim();
+  return Object.keys(payload).length > 0 ? payload : null;
 }
 
 /**

@@ -136,7 +136,7 @@ describe('buildRenamePayload (text fields → the rename route)', () => {
     expect(
       buildRenamePayload({ displayName: 'N', description: '  d  ', criteria: '  c  ' }),
     ).toEqual({ name: 'N' });
-    // A description/criteria-only edit has no gateway route: no rename post.
+    // A description/criteria-only edit rides the describe route: no rename post.
     expect(buildRenamePayload({ description: 'd', criteria: 'c' })).toBeNull();
   });
 

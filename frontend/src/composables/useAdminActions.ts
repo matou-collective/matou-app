@@ -23,6 +23,7 @@ import {
 import {
   CATALOGUE_CREATE_PATH,
   catalogueRenamePath,
+  catalogueDescribePath,
   catalogueAppearancePath,
   catalogueRetirePath,
   catalogueDeletePath,
@@ -30,6 +31,7 @@ import {
   buildCreatePayload,
   deriveSlug,
   buildRenamePayload,
+  buildDescribePayload,
   buildAppearancePayload,
   touchesAppearance,
   touchesRetire,
@@ -44,7 +46,7 @@ import { resolveIssuingRegistry, resolveOrgRegistryId } from 'src/lib/keri/regis
 import { pushHistoryWhenSigner } from 'src/lib/keri/steward/promotionHistory';
 import { findActiveIssuedCredentialSaid, isCredentialRevoked, type WalletCredential } from 'src/lib/keri/notifications';
 import { secureStorage } from 'src/lib/secureStorage';
-import { NotJoined, RotationCancelled, DoorRefused, userFacingMessage } from 'src/lib/keri/steward/errors';
+import { NotJoined, RotationCancelled, DoorRefused, DoorUnreachable, userFacingMessage } from 'src/lib/keri/steward/errors';
 import { openDoor, DIRECTORY_CREDENTIALS_PATH, rosterStatePath, type RosterState } from 'src/lib/keri/steward/door';
 
 // Membership credential schema — the coa-shared Mātou fallback. An IDSS
@@ -663,7 +665,7 @@ export function useAdminActions() {
    * look and a retire cannot clobber the name. A rename / look-change reaches
    * LATER issuances only (ADR 0311 d.4): this writes the catalogue record, NEVER
    * an issued ACDC. The posts run in the fixed order rename → appearance →
-   * retire so a failure leaves a well-defined partial state (retryable).
+   * describe → retire so a failure leaves a well-defined partial state (retryable).
    */
   async function updateCatalogueCredential(slug: string, update: CatalogueUpdate): Promise<void> {
     if (isProcessing.value) throw new Error('Another action is already in progress.');
@@ -679,6 +681,28 @@ export function useAdminActions() {
       if (touchesAppearance(update)) {
         const door = await openCatalogueDoor();
         await door.post(catalogueAppearancePath(slug), buildAppearancePayload(update.look));
+      }
+      const describe = buildDescribePayload(update);
+      if (describe) {
+        const door = await openCatalogueDoor();
+        try {
+          await door.post(catalogueDescribePath(slug), describe);
+        } catch (err) {
+          // A gateway from before the describe route answers 404/405: say so
+          // plainly rather than "the steward door refused the act".
+          // (From a desktop or web build the missing route fails its CORS
+          // preflight instead, which surfaces as DoorUnreachable — and the door
+          // was reachable a moment ago, for the challenge.)
+          const tooOld =
+            err instanceof DoorUnreachable ||
+            (err instanceof DoorRefused && (err.status === 404 || err.status === 405));
+          if (tooOld) {
+            throw new Error(
+              "This community's gateway is too old to save a credential's description or criteria. Any name or look change was saved. Update the gateway, then try again.",
+            );
+          }
+          throw err;
+        }
       }
       if (touchesRetire(update)) {
         const door = await openCatalogueDoor();

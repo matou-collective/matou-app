@@ -289,12 +289,20 @@ async function onSave(slug: string, draft: CatalogueDraft) {
       ...entry,
       ...(update.displayName !== undefined ? { displayName: update.displayName.trim() } : {}),
       ...(update.look !== undefined ? { look: update.look } : {}),
+      ...(update.description !== undefined ? { description: update.description.trim() } : {}),
+      ...(update.criteria !== undefined ? { criteria: update.criteria.trim() } : {}),
     };
     void catalogue.settle(
       (entries) => entries.map((e) => (e.slug === slug ? saved : e)),
       (entries) => {
         const e = entries.find((x) => x.slug === slug);
-        return !!e && e.displayName === saved.displayName && looksEqual(e.look, saved.look);
+        return (
+          !!e &&
+          e.displayName === saved.displayName &&
+          looksEqual(e.look, saved.look) &&
+          e.description === saved.description &&
+          (e.criteria ?? '') === (saved.criteria ?? '')
+        );
       },
     );
   } catch (err) {

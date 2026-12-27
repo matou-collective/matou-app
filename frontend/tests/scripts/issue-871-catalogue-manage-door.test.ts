@@ -172,7 +172,7 @@ describe('create / rename / change-look / retire — one signed door post each (
     expect(payloadFor('/steward/credentials/harvest-partner/retire')).toEqual({});
   });
 
-  it('a combined edit fans out one signed post per verb (rename + appearance)', async () => {
+  it('a combined edit fans out one signed post per verb (rename + appearance + describe)', async () => {
     const { updateCatalogueCredential } = useCatalogueManagement();
     await updateCatalogueCredential('harvest-partner', {
       displayName: 'Harvest Ally',
@@ -180,18 +180,40 @@ describe('create / rename / change-look / retire — one signed door post each (
       criteria: 'Active for a year.',
       look: { icon: 'anchor' },
     });
-    // Text fields ride the rename route; the look rides the appearance route —
-    // two posts, in the fixed rename → appearance order.
+    // The name rides rename, the look appearance, the words describe — three
+    // posts, in the fixed rename → appearance → describe order.
     expect(postedRoutes()).toEqual([
       '/steward/credentials/harvest-partner/rename',
       '/steward/credentials/harvest-partner/appearance',
+      '/steward/credentials/harvest-partner/describe',
     ]);
+    expect(payloadFor('/steward/credentials/harvest-partner/describe')).toEqual({
+      description: 'Now opens two doors.',
+      criteria: 'Active for a year.',
+    });
     expect(payloadFor('/steward/credentials/harvest-partner/rename')).toEqual({
       name: 'Harvest Ally',
     });
     expect(payloadFor('/steward/credentials/harvest-partner/appearance')).toEqual({
       appearance: { mark: 'icon', icon: 'anchor' },
     });
+  });
+});
+
+describe('describe — description and criteria edits are saved', () => {
+  it('a description-only edit posts only the description to the describe route', async () => {
+    const { updateCatalogueCredential } = useCatalogueManagement();
+    await updateCatalogueCredential('harvest-partner', { description: '  New words.  ' });
+    expect(postedRoutes()).toEqual(['/steward/credentials/harvest-partner/describe']);
+    expect(payloadFor('/steward/credentials/harvest-partner/describe')).toEqual({
+      description: 'New words.',
+    });
+  });
+
+  it('clearing the criteria sends an empty string', async () => {
+    const { updateCatalogueCredential } = useCatalogueManagement();
+    await updateCatalogueCredential('harvest-partner', { criteria: '' });
+    expect(payloadFor('/steward/credentials/harvest-partner/describe')).toEqual({ criteria: '' });
   });
 });
 

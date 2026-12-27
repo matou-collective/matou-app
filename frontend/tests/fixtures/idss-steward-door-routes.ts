@@ -47,6 +47,7 @@ export const IDSS_STEWARD_DOOR_ROUTES: readonly IdssRoute[] = [
   // internal/controlapi/idip_steward_catalogue.go — manage the catalogue (§8).
   { method: 'POST', template: '/steward/credentials', source: 'idip_steward_catalogue.go' },
   { method: 'POST', template: '/steward/credentials/{slug}/rename', source: 'idip_steward_catalogue.go' },
+  { method: 'POST', template: '/steward/credentials/{slug}/describe', source: 'idip_steward_catalogue.go' },
   { method: 'POST', template: '/steward/credentials/{slug}/appearance', source: 'idip_steward_catalogue.go' },
   { method: 'POST', template: '/steward/credentials/{slug}/retire', source: 'idip_steward_catalogue.go' },
   { method: 'POST', template: '/steward/credentials/{slug}/delete', source: 'idip_steward_catalogue.go' },
