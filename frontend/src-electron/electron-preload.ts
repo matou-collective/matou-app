@@ -38,4 +38,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   onDeepLink: (callback: (url: string) => void) => {
     ipcRenderer.on('deep-link', (_event, url: string) => callback(url));
   },
+  // Sign-in hand-off (#893 follow-up): tell the main process this community's
+  // sign-in address, so other community apps on this computer can pass our
+  // sign-in links to us.
+  registerSigninDoor: (door: string) => ipcRenderer.invoke('register-signin-door', door),
 });

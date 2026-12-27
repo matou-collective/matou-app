@@ -6,7 +6,7 @@
  * the approve card, a pairing link lands on the link-device screen with the
  * payload stashed, and anything malformed is ignored (the app stays home).
  */
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { setActivePinia, createPinia } from 'pinia';
 import type { Router } from 'vue-router';
 
@@ -19,6 +19,11 @@ vi.mock('src/lib/signin/foreignDoor', () => ({
   isDoorForThisApp: (door: string) => isDoorForThisApp(door),
 }));
 
+// The home door the descriptor reports — what the desktop hand-off register is
+// told (#893 follow-up).
+const getSigninUrl = vi.fn(async (): Promise<string | undefined> => 'https://id.example.nz/login');
+vi.mock('src/lib/clientConfig', () => ({ getSigninUrl: () => getSigninUrl() }));
+
 import { classifyDeepLink } from 'src/lib/deepLink';
 import { isPairingLink } from 'src/lib/pairing/link';
 import {
@@ -26,6 +31,7 @@ import {
   consumePendingPairLink,
   consumeInboxDeepLinkTarget,
   setDeepLinkRouter,
+  registerHomeDoorForHandoff,
   __resetDeepLinkForTest,
 } from 'src/composables/useDeepLink';
 import { useOnboardingStore } from 'src/stores/onboarding';
@@ -240,5 +246,46 @@ describe('handleDeepLink', () => {
   it('does not throw when the router is not wired yet', async () => {
     __resetDeepLinkForTest();
     await expect(handleDeepLink(SIGNIN)).resolves.toBeUndefined();
+  });
+});
+
+describe('registerHomeDoorForHandoff (#893 follow-up)', () => {
+  const g = globalThis as unknown as { window?: { electronAPI?: { registerSigninDoor?: (d: string) => Promise<boolean> } } };
+  let registerSigninDoor: ReturnType<typeof vi.fn<(door: string) => Promise<boolean>>>;
+
+  beforeEach(() => {
+    __resetDeepLinkForTest();
+    getSigninUrl.mockReset();
+    getSigninUrl.mockResolvedValue('https://id.example.nz/login');
+    registerSigninDoor = vi.fn(async (_door: string) => true);
+    g.window = { electronAPI: { registerSigninDoor } };
+  });
+  afterEach(() => {
+    delete g.window;
+  });
+
+  it("tells the desktop shell this community's sign-in address, once", async () => {
+    await registerHomeDoorForHandoff();
+    await registerHomeDoorForHandoff();
+    expect(registerSigninDoor).toHaveBeenCalledTimes(1);
+    expect(registerSigninDoor).toHaveBeenCalledWith('https://id.example.nz/login');
+  });
+
+  it('tries again after the shell refused or the descriptor was missing', async () => {
+    getSigninUrl.mockResolvedValueOnce(undefined);
+    await registerHomeDoorForHandoff();
+    expect(registerSigninDoor).not.toHaveBeenCalled();
+    registerSigninDoor.mockResolvedValueOnce(false);
+    await registerHomeDoorForHandoff();
+    await registerHomeDoorForHandoff();
+    expect(registerSigninDoor).toHaveBeenCalledTimes(2);
+  });
+
+  it('does nothing off the desktop, and never throws', async () => {
+    delete g.window;
+    await expect(registerHomeDoorForHandoff()).resolves.toBeUndefined();
+    g.window = {};
+    getSigninUrl.mockRejectedValueOnce(new Error('offline'));
+    await expect(registerHomeDoorForHandoff()).resolves.toBeUndefined();
   });
 });

@@ -31,6 +31,7 @@ import { signinLinkToLocation, foreignSigninLocation } from 'src/composables/use
 import { parseSigninLink } from 'src/lib/signin/link';
 import { isDoorForThisApp } from 'src/lib/signin/foreignDoor';
 import { getAppPlugin } from 'src/lib/capacitor';
+import { getSigninUrl } from 'src/lib/clientConfig';
 import { useOnboardingStore } from 'src/stores/onboarding';
 
 let router: Router | null = null;
@@ -63,6 +64,28 @@ export function setDeepLinkRouter(r: Router): void {
   router = r;
 }
 
+/** The door last recorded with the desktop shell, so it is sent once per change. */
+let registeredHomeDoor = '';
+
+/**
+ * Desktop only: tell the Electron main process this community's sign-in address
+ * so other community apps on the computer can hand our sign-in links to us
+ * (#893 follow-up, `src-electron/signin-handoff.ts`). Best effort and silent —
+ * with no descriptor yet (or off the desktop) there is simply nothing recorded,
+ * and it is tried again on the next sign-in link.
+ */
+export async function registerHomeDoorForHandoff(): Promise<void> {
+  const register = typeof window === 'undefined' ? undefined : window.electronAPI?.registerSigninDoor;
+  if (!register) return;
+  try {
+    const home = await getSigninUrl();
+    if (!home || home === registeredHomeDoor) return;
+    if (await register(home)) registeredHomeDoor = home;
+  } catch {
+    /* no descriptor yet, or the shell refused — try again later */
+  }
+}
+
 /**
  * Route a raw `matou://…` URL. Safe to call before the router is wired (the nav
  * is simply dropped) and on any platform.
@@ -77,13 +100,17 @@ export async function handleDeepLink(raw: string): Promise<void> {
   if (kind === 'signin') {
     const ask = parseSigninLink(url);
     if (!ask) return; // malformed — stay home, as before
+    // Keep the desktop hand-off register current (no-op elsewhere).
+    void registerHomeDoorForHandoff();
     // Every branded kit claims the one `matou://` scheme, so the OS may have
     // opened THIS app for a link that is another community's sign-in (#893,
     // idss #2647). The member did not choose this app, so if the link's door is
     // not this app's community, do not show this app's own approve card or its
-    // first-contact prompt — say which sign-in site the link is for. (A code
-    // the member scans or pastes inside the app is not checked here; that path
-    // keeps first contact, #535.)
+    // first-contact prompt — say which sign-in site the link is for. On the
+    // desktop the main process has already tried to hand the link to that
+    // community's installed app (signin-handoff.ts), so reaching here means no
+    // installed app serves it. (A code the member scans or pastes inside the
+    // app is not checked here; that path keeps first contact, #535.)
     if (!(await isDoorForThisApp(ask.door))) {
       if (router) await router.push(foreignSigninLocation(ask));
       return;
@@ -184,4 +211,5 @@ export function __resetDeepLinkForTest(): void {
   router = null;
   pendingPairPayload = null;
   pendingInboxTarget = null;
+  registeredHomeDoor = '';
 }

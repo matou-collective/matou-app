@@ -18,6 +18,7 @@
 import { defineStore } from 'pinia';
 import { computed, ref } from 'vue';
 import { secureStorage } from 'src/lib/secureStorage';
+import { normalizeDoor } from 'src/lib/signin/door';
 
 /** One remembered sign-in site (spec story 17). */
 export interface KnownDoor {
@@ -40,13 +41,9 @@ const STORAGE_KEY = 'matou_known_doors';
 /** The home site's URL, kept apart so it is never Forgotten (story 19). */
 const HOME_KEY = 'matou_home_door';
 
-/** Strip a trailing slash so `https://id.example.nz/` and `…nz` are one door.
- *  Exported as {@link normalizeDoor} so the deep-link door check
- *  (`isDoorForThisApp`) compares a link's door against the descriptor's home
- *  door with the byte-for-byte-same rule this store keys on (#893). */
-export function normalizeDoor(url: string): string {
-  return url.trim().replace(/\/+$/, '');
-}
+// The door rule lives in src/lib/signin/door.ts (shared with the Electron main
+// process); re-exported here for the callers that already import it from the store.
+export { normalizeDoor };
 
 /** Internal alias kept for the store body's existing call sites. */
 const normalize = normalizeDoor;
