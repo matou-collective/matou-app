@@ -250,5 +250,58 @@ export async function loadVerifiedImage(image: CredentialImage): Promise<string 
   }
 }
 
+/**
+ * Where a community's logo is served: `https://<apex>/brand/logo`, the origin of
+ * the descriptor's `api_url` (idss `internal/controlapi/brandfiles.go` — public,
+ * `Access-Control-Allow-Origin: *`, its sha256 as a strong ETag precisely so a
+ * credential can reference it by URL + digest, DDR 0217 amendment ruling 11).
+ * Null when `api_url` is absent or not an http(s) URL.
+ */
+export function communityLogoUrl(apiUrl: string): string | null {
+  try {
+    const u = new URL(apiUrl);
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') return null;
+    return `${u.origin}/brand/logo`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolve the community logo as a credential image reference — its served URL
+ * and the sha256 of the bytes served RIGHT NOW — for baking into a credential
+ * whose mark is the community logo. The look is fixed at issue: the digest pins
+ * the logo as it was that day, and a wallet that has seen it keeps showing it
+ * from its digest cache even after the community changes its logo. (A wallet
+ * that first sees the credential AFTER such a change gets a digest mismatch and
+ * falls back, as for any image mark.)
+ *
+ * Seeds the verified-image cache so the issuing wallet draws it with no second
+ * fetch. Never throws: a community with no logo, or an unreachable apex,
+ * resolves null and the credential is issued without an image.
+ */
+export async function resolveCommunityLogoRef(
+  apiUrl: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<CredentialImage | null> {
+  const url = communityLogoUrl(apiUrl);
+  if (!url) return null;
+  try {
+    // no-store: the digest must be of the logo the apex serves today, not a
+    // stale HTTP-cached copy other wallets could never reproduce.
+    const res = await fetchImpl(url, { cache: 'no-store' });
+    if (!res.ok) return null;
+    const buf = await res.arrayBuffer();
+    if (!buf.byteLength) return null;
+    const digest = await sha256Hex(buf);
+    const dataUrl = bufferToDataUrl(buf, res.headers.get('content-type') || 'image/png');
+    imageMemCache.set(digest, dataUrl);
+    lsSet(LS_IMAGE_PREFIX + digest, dataUrl);
+    return { url, digest };
+  } catch {
+    return null;
+  }
+}
+
 // Exposed for tests only.
 export const __imageCacheForTest = imageMemCache;

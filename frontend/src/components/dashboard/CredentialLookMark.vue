@@ -6,8 +6,10 @@
   >
     <img v-if="imageUrl" :src="imageUrl" alt="" class="look-image" />
     <component v-else-if="iconComponent" :is="iconComponent" :size="iconSize" />
-    <!-- No icon and no image → the community seal (the `mark-logo` default). -->
-    <BadgeCheck v-else :size="iconSize" />
+    <!-- No icon and no image → the COMMUNITY LOGO (the `mark-logo` default), as
+         the IDSS panel's CredentialTile draws it. This is what an issued
+         credential then carries: issuance bakes the logo as its image. -->
+    <img v-else :src="kitLogo" alt="" class="look-logo" data-test="look-community-logo" />
   </div>
 </template>
 
@@ -21,7 +23,7 @@
  * what the catalogue and the picker carry before anyone holds the credential.
  */
 import { ref, computed, watch, toRef } from 'vue';
-import { BadgeCheck } from 'lucide-vue-next';
+import kitLogo from 'src/assets/kit/logo.png';
 import type { CredentialLook } from 'src/lib/descriptor';
 import { resolveLucideIcon, pickInk, loadVerifiedImage } from 'src/lib/credentialAppearance';
 
@@ -75,5 +77,14 @@ watch(
   width: 100%;
   height: 100%;
   object-fit: cover;
+}
+/* The logo is a wide mark, so it is contained (never cropped) with the panel
+   tile's 2px breathing room. */
+.look-logo {
+  width: 100%;
+  height: 100%;
+  padding: 2px;
+  box-sizing: border-box;
+  object-fit: contain;
 }
 </style>

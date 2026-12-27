@@ -15,7 +15,10 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 const { openDoor } = vi.hoisted(() => ({ openDoor: vi.fn() }));
 const { getCommunityDescriptor } = vi.hoisted(() => ({ getCommunityDescriptor: vi.fn() }));
 const { resolveHeldOrgGroup } = vi.hoisted(() => ({ resolveHeldOrgGroup: vi.fn() }));
-const { signGroupMemberChallenge } = vi.hoisted(() => ({ signGroupMemberChallenge: vi.fn() }));
+const { signGroupMemberChallenge, groupMemberAid } = vi.hoisted(() => ({
+  signGroupMemberChallenge: vi.fn(),
+  groupMemberAid: vi.fn(),
+}));
 
 vi.mock('src/lib/keri/steward/door', async (importOriginal) => {
   const actual = await importOriginal<typeof import('src/lib/keri/steward/door')>();
@@ -27,6 +30,7 @@ vi.mock('src/lib/keri/client', () => ({
   useKERIClient: () => ({
     getSignifyClient: () => ({}),
     signGroupMemberChallenge,
+    groupMemberAid,
   }),
 }));
 
@@ -35,6 +39,7 @@ import { STEWARD_INVITES_PATH } from 'src/lib/keri/steward/door';
 import { DoorRefused } from 'src/lib/keri/steward/errors';
 
 const ORG_AID = 'EOrgGroupAid0000000000000000000000000000000';
+const STEWARD_AID = 'EStewardOwnAid00000000000000000000000000000';
 const API_URL = 'https://whakatohea.idss.nz/api/v1/idip';
 
 function idssDescriptor(over: Record<string, unknown> = {}) {
@@ -57,19 +62,22 @@ describe('useIdssInvite (#870)', () => {
     getCommunityDescriptor.mockResolvedValue(idssDescriptor());
     resolveHeldOrgGroup.mockResolvedValue(ORG_AID);
     signGroupMemberChallenge.mockResolvedValue('0BStubSig');
+    groupMemberAid.mockResolvedValue(STEWARD_AID);
   });
 
-  it('mints through the door: posts the preset + flags to the invite route, signed by the group AID', async () => {
-    const { handle, posts } = recordingDoor({ token: 'TOK123', link: 'matou://join?t=TOK123' });
+  it('mints through the door: posts the preset + flags to the invite route, signed as the steward own AID (not the group)', async () => {
+    const { handle, posts } = recordingDoor({ token: 'TOK123', app_link: 'matou://join?t=TOK123' });
     openDoor.mockResolvedValue(handle);
 
     const invite = useIdssInvite();
     const ok = await invite.createInvite({ presetSlugs: ['volunteer'], singleUse: true });
 
     expect(ok).toBe(true);
-    // The door is opened against the descriptor's api_url + group AID.
+    // The door is opened against the descriptor's api_url, naming the STEWARD'S
+    // OWN AID — the gateway refuses the group AID itself (not_steward).
+    expect(groupMemberAid).toHaveBeenCalledWith(ORG_AID);
     expect(openDoor).toHaveBeenCalledWith(
-      expect.objectContaining({ apiUrl: API_URL, aid: ORG_AID, sign: expect.any(Function) }),
+      expect.objectContaining({ apiUrl: API_URL, aid: STEWARD_AID, sign: expect.any(Function) }),
     );
     // It signs with the group AID's current member key.
     const { sign } = openDoor.mock.calls[0]![0] as { sign: (m: string) => Promise<string> };
@@ -79,8 +87,9 @@ describe('useIdssInvite (#870)', () => {
     expect(posts).toHaveLength(1);
     expect(posts[0]!.route).toBe(STEWARD_INVITES_PATH);
     expect(posts[0]!.payload.preset).toEqual(['membership', 'volunteer']);
-    expect(posts[0]!.payload.single_use).toBe(true);
-    expect(posts[0]!.payload.expires_at).toBeUndefined();
+    // The gateway's flag is `multi_use` (keriawire.MintInviteRequest).
+    expect(posts[0]!.payload.multi_use).toBe(false);
+    expect(posts[0]!.payload).not.toHaveProperty('single_use');
     // The app-first link is the gateway's own.
     expect(invite.result.value).toEqual({ link: 'matou://join?t=TOK123', token: 'TOK123' });
   });
@@ -95,7 +104,7 @@ describe('useIdssInvite (#870)', () => {
     const invite = useIdssInvite();
     await invite.createInvite({ presetSlugs: ['membership', 'volunteer'], singleUse: false });
     expect(posts[0]!.payload.preset).toEqual(['membership', 'volunteer']);
-    expect(posts[0]!.payload.single_use).toBe(false);
+    expect(posts[0]!.payload.multi_use).toBe(true);
   });
 
   it('never puts Administrator in the preset (founding is the promotion rail, §5.2)', async () => {

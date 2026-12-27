@@ -111,29 +111,49 @@ export function validateDraft(
   return null;
 }
 
-/** A look carries a value worth sending only when at least one field is set. */
-function cleanLook(look: CredentialLook | undefined): CredentialLook {
-  const out: CredentialLook = {};
-  if (look?.icon) out.icon = look.icon;
-  if (look?.background) out.background = look.background;
-  if (look?.image?.url && look.image.digest) out.image = { url: look.image.url, digest: look.image.digest };
+/**
+ * The gateway's wire appearance (idss `keriawire.CredentialAppearanceView`): the
+ * mark is NAMED (`logo` | `icon` | `image`), the image is the served URL as a
+ * plain string, and the background is lowercase `#rrggbb`.
+ */
+export interface WireAppearance {
+  mark: 'logo' | 'icon' | 'image';
+  icon?: string;
+  image?: string;
+  background?: string;
+}
+
+/**
+ * Map the app's {@link CredentialLook} to the gateway appearance. The app keeps
+ * no `mark` (it reads the mark from which field is present), so it is named
+ * here: an image wins over an icon, and neither is the community logo. The
+ * gateway refuses a mark that carries another mark's field (`ValidateAppearance`
+ * — a 409), so exactly one of icon / image is sent. An image must be a URL the
+ * gateway serves; the digest stays app-side (the wallet re-verifies by content).
+ */
+export function toWireAppearance(look: CredentialLook | undefined): WireAppearance {
+  let out: WireAppearance;
+  if (look?.image?.url && look.image.digest) out = { mark: 'image', image: look.image.url };
+  else if (look?.icon) out = { mark: 'icon', icon: look.icon };
+  else out = { mark: 'logo' };
+  if (look?.background) out.background = look.background.toLowerCase();
   return out;
 }
 
 /**
- * The create payload (snake_case on the wire, matching the door's other acts).
- * The slug is derived here and travels with the write so the control plane
- * records the stable identity the app will read back (DDR 0217 r.2). The look
- * is the catalogue's CURRENT look — a later change reaches later issuances only
+ * The create payload — idss `keriawire.CreateCredentialRequest`:
+ * `{name, description?, criteria?, appearance?}`. No slug travels: the gateway
+ * derives it from the name itself (`keria.Slugify`) and answers with the
+ * created definition, whose `slug` the caller reads back ({@link deriveSlug} is
+ * the app's preview of it and its collision pre-check). The appearance is the
+ * catalogue's CURRENT look — a later change reaches later issuances only
  * (ADR 0311 d.4), so a held credential keeps the look baked at its issue.
  */
 export function buildCreatePayload(draft: CatalogueDraft): Record<string, unknown> {
-  const displayName = draft.displayName.trim();
   const payload: Record<string, unknown> = {
-    slug: deriveSlug(displayName),
-    display_name: displayName,
+    name: draft.displayName.trim(),
     description: draft.description.trim(),
-    look: cleanLook(draft.look),
+    appearance: toWireAppearance(draft.look),
   };
   const criteria = draft.criteria?.trim();
   if (criteria) payload.criteria = criteria;
@@ -157,30 +177,32 @@ export interface CatalogueUpdate {
 }
 
 /**
- * Build the body for the **rename** route — the catalogue entry's text fields
- * (display name, description, criteria). idss #2297 keys the entry by `{slug}`
- * in the route path, so the body carries only the touched text fields. Returns
- * `null` when the update touches no text field, so the caller skips the rename
- * post entirely (the look and the retired flag ride their own verb routes). A
- * rename reaches LATER issuances only (ADR 0311 d.4) — this writes the catalogue
- * record, never an issued ACDC.
+ * Build the body for the **rename** route — idss
+ * `keriawire.RenameCredentialRequest`: `{name}` and nothing else. The entry is
+ * keyed by `{slug}` in the route path. Returns `null` when the update does not
+ * touch the name, so the caller skips the rename post entirely (the look and
+ * the retired flag ride their own verb routes). A rename reaches LATER
+ * issuances only (ADR 0311 d.4) — this writes the catalogue record, never an
+ * issued ACDC.
+ *
+ * KNOWN GAP: the gateway serves no route that edits a definition's description
+ * or criteria after create, so a change to either is NOT sent — posting them to
+ * rename would be silently dropped, and a description-only edit would post an
+ * empty name. They stay on {@link CatalogueUpdate} for the day a route lands.
  */
 export function buildRenamePayload(update: CatalogueUpdate): Record<string, unknown> | null {
-  const payload: Record<string, unknown> = {};
-  if (update.displayName !== undefined) payload.display_name = update.displayName.trim();
-  if (update.description !== undefined) payload.description = update.description.trim();
-  if (update.criteria !== undefined) payload.criteria = update.criteria.trim();
-  return Object.keys(payload).length ? payload : null;
+  if (update.displayName === undefined) return null;
+  return { name: update.displayName.trim() };
 }
 
 /**
- * Build the body for the **appearance** route — the catalogue entry's look. The
- * entry is keyed by `{slug}` in the route path (idss #2297), so the body carries
- * only the cleaned look. A change-look reaches LATER issuances only (ADR 0311
- * d.4).
+ * Build the body for the **appearance** route — idss
+ * `keriawire.SetAppearanceRequest`: `{appearance}`. The entry is keyed by
+ * `{slug}` in the route path (idss #2297). A change-look reaches LATER
+ * issuances only (ADR 0311 d.4).
  */
 export function buildAppearancePayload(look: CredentialLook | undefined): Record<string, unknown> {
-  return { look: cleanLook(look) };
+  return { appearance: toWireAppearance(look) };
 }
 
 /** True when an update touches the look, so the caller posts the appearance act. */

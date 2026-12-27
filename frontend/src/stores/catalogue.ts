@@ -65,5 +65,41 @@ export const useCatalogueStore = defineStore('catalogue', {
       this.loaded = false;
       await this.load(true);
     },
+
+    /**
+     * Show a catalogue write the gateway has ACCEPTED straight away, then
+     * re-read the descriptor until it reflects it.
+     *
+     * The gateway republishes the `credentials` block a moment AFTER it answers
+     * the write, so a single re-read right after a save can fetch the old block
+     * — and the config cache would then hold that stale copy for minutes, which
+     * read as "saved, but nothing changed". So `patch` is applied to the entries
+     * now (the app knows what it wrote), and the descriptor is re-read with a
+     * short backoff; only a read that `reflects` the write replaces the entries.
+     * If none does within the budget the patched entries stand and the cache is
+     * left empty, so the next ordinary load reads the descriptor afresh.
+     */
+    async settle(
+      patch: (entries: CatalogueEntry[]) => CatalogueEntry[],
+      reflects: (entries: CatalogueEntry[]) => boolean,
+      delaysMs: readonly number[] = [400, 800, 1500, 2500, 4000, 6000],
+    ): Promise<void> {
+      this.entries = patch(this.entries);
+      this.loaded = true;
+      for (const delay of delaysMs) {
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        await clearClientConfigCache();
+        try {
+          const fresh = await getCredentialCatalogue();
+          if (reflects(fresh)) {
+            this.entries = fresh;
+            return;
+          }
+        } catch {
+          // A failed read is retried; the patched entries stand meanwhile.
+        }
+      }
+      await clearClientConfigCache();
+    },
   },
 });

@@ -50,6 +50,8 @@ export interface IdssInviteResult {
 interface MintResponse {
   token?: string;
   invite_token?: string;
+  /** idss keriawire.StewardInviteView — the app-first link. */
+  app_link?: string;
   link?: string;
   invite_url?: string;
   url?: string;
@@ -89,8 +91,9 @@ export function useIdssInvite() {
 
       const door = await openDoor({
         apiUrl: descriptor.api_url ?? '',
-        aid: orgAid,
-        // The group AID signs the challenge with its CURRENT member key.
+        // The proof names the steward's OWN AID — the gateway refuses the
+        // group AID itself — signed with that member's current key.
+        aid: await keriClient.groupMemberAid(orgAid),
         sign: (message: string) => keriClient.signGroupMemberChallenge(orgAid, message),
       });
 
@@ -105,7 +108,9 @@ export function useIdssInvite() {
       );
       const payload: Record<string, unknown> = {
         preset,
-        single_use: config.singleUse,
+        // idss keriawire.MintInviteRequest: the flag is `multi_use` (absent =
+        // single-use).
+        multi_use: !config.singleUse,
       };
       if (config.expiresInDays && config.expiresInDays > 0) {
         const expiry = new Date(Date.now() + config.expiresInDays * 24 * 60 * 60 * 1000);
@@ -117,7 +122,7 @@ export function useIdssInvite() {
       // Present the gateway's own app-first link when it returns one; otherwise
       // the token is the shareable code (the exact link shape is the gateway's
       // contract to settle — spec §7, §12).
-      const link = minted.link ?? minted.invite_url ?? minted.url ?? token;
+      const link = minted.app_link || minted.link || minted.invite_url || minted.url || token;
       if (!link) {
         throw new Error('The gateway minted no invite token.');
       }

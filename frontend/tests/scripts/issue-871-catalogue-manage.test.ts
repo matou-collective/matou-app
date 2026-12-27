@@ -111,17 +111,16 @@ describe('buildCreatePayload', () => {
       look: { icon: 'leaf', background: '#2e7d32', image: undefined },
     });
     expect(payload).toEqual({
-      slug: 'harvest-partner',
-      display_name: 'Harvest Partner',
+      name: 'Harvest Partner',
       description: 'Opens the harvest door.',
       criteria: 'Active in the rohe.',
-      look: { icon: 'leaf', background: '#2e7d32' },
+      appearance: { mark: 'icon', icon: 'leaf', background: '#2e7d32' },
     });
   });
 
   it('omits an empty criteria and an empty look', () => {
     const payload = buildCreatePayload({ displayName: 'Plain', description: '', criteria: '   ', look: {} });
-    expect(payload).toEqual({ slug: 'plain', display_name: 'Plain', description: '', look: {} });
+    expect(payload).toEqual({ name: 'Plain', description: '', appearance: { mark: 'logo' } });
     expect(payload).not.toHaveProperty('criteria');
   });
 });
@@ -129,14 +128,16 @@ describe('buildCreatePayload', () => {
 describe('buildRenamePayload (text fields → the rename route)', () => {
   it('a rename sends only the display name (the slug keys the route path)', () => {
     expect(buildRenamePayload({ displayName: '  Harvest Ally  ' })).toEqual({
-      display_name: 'Harvest Ally',
+      name: 'Harvest Ally',
     });
   });
 
-  it('carries the touched text fields (name + description + criteria), trimmed', () => {
+  it('sends ONLY the name — the gateway rename route takes no description or criteria', () => {
     expect(
       buildRenamePayload({ displayName: 'N', description: '  d  ', criteria: '  c  ' }),
-    ).toEqual({ display_name: 'N', description: 'd', criteria: 'c' });
+    ).toEqual({ name: 'N' });
+    // A description/criteria-only edit has no gateway route: no rename post.
+    expect(buildRenamePayload({ description: 'd', criteria: 'c' })).toBeNull();
   });
 
   it('returns null when the update touches no text field (so the caller skips the rename post)', () => {
@@ -147,14 +148,26 @@ describe('buildRenamePayload (text fields → the rename route)', () => {
 });
 
 describe('buildAppearancePayload (look → the appearance route)', () => {
-  it('sends the cleaned look under `look` (the slug keys the route path)', () => {
+  it('sends the gateway appearance under `appearance`, naming the mark', () => {
     expect(buildAppearancePayload({ icon: 'anchor', background: '#01579b' })).toEqual({
-      look: { icon: 'anchor', background: '#01579b' },
+      appearance: { mark: 'icon', icon: 'anchor', background: '#01579b' },
     });
   });
 
-  it('an empty look sends an empty look object', () => {
-    expect(buildAppearancePayload({})).toEqual({ look: {} });
-    expect(buildAppearancePayload(undefined)).toEqual({ look: {} });
+  it('an empty look is the community-logo mark', () => {
+    expect(buildAppearancePayload({})).toEqual({ appearance: { mark: 'logo' } });
+    expect(buildAppearancePayload(undefined)).toEqual({ appearance: { mark: 'logo' } });
+  });
+
+  it('a logo mark keeps its background, lower-cased to the gateway #rrggbb form', () => {
+    expect(buildAppearancePayload({ background: '#0F766E' })).toEqual({
+      appearance: { mark: 'logo', background: '#0f766e' },
+    });
+  });
+
+  it('an image mark sends the served URL as a string and no icon', () => {
+    expect(
+      buildAppearancePayload({ icon: 'leaf', image: { url: 'https://x/credential-images/a.png', digest: 'abc' } }),
+    ).toEqual({ appearance: { mark: 'image', image: 'https://x/credential-images/a.png' } });
   });
 });

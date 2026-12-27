@@ -1,5 +1,9 @@
 <!--
-  WalletCredentialCard — the wallet's credential card, drawn to the same anatomy
+  CredentialCard — THE credential card. Every place the app shows a credential
+  draws it through this one component, so a member meets the same card
+  everywhere: the wallet's Credentials tab and the sign-in approve screen (a
+  held `credential`), and the steward's Credentials catalogue (a bare `look`,
+  before anyone holds it). It is drawn to the same anatomy
   as the IDSS control panel's credential card so the two read as one design
   (issue #633, follow-up to #622). Element-for-element the panel's card:
 
@@ -32,16 +36,21 @@
   <article class="wallet-cred-card" :class="{ painted }" :style="cardStyle">
     <header class="cred-head">
       <div class="cred-tile">
-        <CredentialMark :credential="credential" :icon-size="24" />
+        <CredentialLookMark v-if="look" :look="look" :icon-size="24" />
+        <CredentialMark v-else-if="credential" :credential="credential" :icon-size="24" />
       </div>
-      <span class="cred-chip" :class="painted ? 'chip-painted' : statusTone">
+      <span
+        v-if="statusLabel"
+        class="cred-chip"
+        :class="[statusTone, { 'chip-painted': painted }]"
+      >
         {{ statusLabel }}
       </span>
     </header>
 
     <div class="cred-body">
       <h4 class="cred-name" data-field="credential-name">{{ name }}</h4>
-      <span class="cred-tag">{{ tag }}</span>
+      <span v-if="tag" class="cred-tag">{{ tag }}</span>
       <p v-if="serviceName" class="cred-line cred-prod">
         services know it as <code>{{ serviceName }}</code>
       </p>
@@ -53,7 +62,15 @@
     <footer class="cred-foot">
       <span class="cred-date">{{ footer }}</span>
       <slot name="action" :painted="painted">
-        <button type="button" class="cred-open" @click="$emit('open')">OPEN</button>
+        <button
+          type="button"
+          class="cred-open"
+          :disabled="actionDisabled"
+          :data-test="actionTest"
+          @click="$emit('open')"
+        >
+          {{ actionLabel }}
+        </button>
       </slot>
     </footer>
   </article>
@@ -63,21 +80,34 @@
 import { computed } from 'vue';
 import type { WalletCredential } from 'stores/wallet';
 import { pickInk } from 'src/lib/credentialAppearance';
-import CredentialMark from './CredentialMark.vue';
+import type { CredentialLook } from 'src/lib/descriptor';
+import CredentialMark from 'components/wallet/CredentialMark.vue';
+import CredentialLookMark from 'components/dashboard/CredentialLookMark.vue';
 
-const props = defineProps<{
-  credential: WalletCredential;
+const props = withDefaults(
+  defineProps<{
+  /** A held credential — its mark and the look it wears. */
+  credential?: WalletCredential;
+  /** A catalogue look, for a credential nobody holds yet. Wins over `credential`. */
+  look?: CredentialLook;
   name: string;
-  tag: string;
-  statusLabel: string;
-  statusTone: 'healthy' | 'warning';
+  tag?: string;
+  /** The status chip's word; no chip when blank. */
+  statusLabel?: string;
+  statusTone?: 'healthy' | 'warning';
   subtitle?: string;
   /** The slug services gate on (a.committee / role) — the panel's "services know it as" line. */
   serviceName?: string;
   description?: string;
-  footer: string;
+  footer?: string;
   recipient?: string;
-}>();
+  /** The foot button's word, test id and disabled state. */
+  actionLabel?: string;
+  actionTest?: string;
+  actionDisabled?: boolean;
+  }>(),
+  { statusTone: 'healthy', actionLabel: 'OPEN', footer: '' },
+);
 
 defineEmits<{ (e: 'open'): void }>();
 
@@ -86,7 +116,9 @@ defineEmits<{ (e: 'open'): void }>();
 // currentColor-based) follow it. `--cred-paint-bg` carries the background back
 // down so the OPEN button and white chip can invert against the painted card,
 // and `--cred-paint-ink` the ink, for an `action` slot that inverts the pair.
-const background = computed(() => props.credential.display?.background ?? null);
+const background = computed(
+  () => (props.look ? props.look.background : props.credential?.display?.background) || null,
+);
 const painted = computed(() => !!background.value);
 const ink = computed(() => (background.value ? pickInk(background.value) : null));
 
@@ -175,7 +207,6 @@ const cardStyle = computed(() =>
 
 .cred-chip.chip-painted {
   border-color: rgba(0, 0, 0, 0.08);
-  color: #3f6b3a;
 }
 
 .cred-body {
@@ -286,6 +317,11 @@ const cardStyle = computed(() =>
   color: var(--matou-background, #ffffff);
   cursor: pointer;
   text-transform: uppercase;
+}
+
+.cred-open:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .cred-open:hover,

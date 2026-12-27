@@ -99,9 +99,12 @@ export function resolveCatalogueSchema(
   return '';
 }
 
-/** A credential's baked `look` carries a value worth sending only when non-empty. */
-function hasLook(look: CredentialLook | undefined): look is CredentialLook {
-  return !!look && (!!look.icon || !!look.background || !!look.image);
+/**
+ * True when a look's mark is the COMMUNITY LOGO — neither an icon nor an image
+ * was chosen (the picker's "Community logo", the gateway's `mark: "logo"`).
+ */
+export function usesCommunityLogo(look: CredentialLook | undefined): boolean {
+  return !look?.icon && !(look?.image?.url && look.image.digest);
 }
 
 /**
@@ -113,19 +116,39 @@ function hasLook(look: CredentialLook | undefined): look is CredentialLook {
  * Membership and Administrator are NOT built here — Membership uses
  * `buildMembershipAttributes` (its closed IDSS schema), and Administrator is
  * issued through the steward-promotion ceremony (spec §5.2), never as a plain
- * ACDC. The community-credential schema shape is the idss-settled open contract
- * point (spec §5.1); this bakes the two fields the ADR names and nothing it has
- * no schema for.
+ * ACDC.
+ *
+ * The shape is idss's committee credential (`internal/credschema`:
+ * `AuthorCommittee` + `displaySubschema`), a CLOSED schema:
+ *
+ *   { communityName, committee: <slug>, display: { name, icon?, background?, image? } }
+ *
+ * `committee` is the slug services gate on; the display NAME is required inside
+ * `display` (not beside it), and `display` admits only those four keys in that
+ * order. `image` is `{url, digest}` — a referenced mark, never inline bytes.
+ *
+ * `communityLogo` is the community's logo reference resolved at issue
+ * (`resolveCommunityLogoRef`). When the look's mark is the community logo it is
+ * baked as the image, so the credential carries the logo itself — pinned by
+ * digest, drawn by every wallet — instead of leaving each wallet to draw a
+ * generic seal. Absent (no logo, apex unreachable) the display is still baked
+ * with its name and background.
  */
 export function buildCatalogueAttributes(
-  entry: Pick<CatalogueEntry, 'displayName' | 'look'>,
+  entry: Pick<CatalogueEntry, 'slug' | 'displayName' | 'look'>,
   communityName: string,
+  communityLogo?: { url: string; digest: string } | null,
 ): Record<string, unknown> {
-  return {
-    communityName,
-    name: entry.displayName,
-    ...(hasLook(entry.look) ? { display: entry.look } : {}),
-  };
+  const look = entry.look ?? {};
+  const display: Record<string, unknown> = { name: entry.displayName };
+  const ownImage = look.image?.url && look.image.digest ? look.image : null;
+  if (!ownImage && look.icon) display.icon = look.icon;
+  if (look.background) display.background = look.background.toLowerCase();
+  if (ownImage) display.image = { url: ownImage.url, digest: ownImage.digest };
+  else if (usesCommunityLogo(look) && communityLogo) {
+    display.image = { url: communityLogo.url, digest: communityLogo.digest };
+  }
+  return { communityName, committee: entry.slug, display };
 }
 
 /**

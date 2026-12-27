@@ -60,6 +60,7 @@ const keriClientMock = {
   grantCredential: vi.fn(async () => ({ said: 'ENEW' })),
   exportCredential: vi.fn(async () => 'CESR-BYTES'),
   signGroupMemberChallenge: vi.fn(async () => '0BSig'),
+  groupMemberAid: vi.fn(async () => 'ESTEWARDMEMBER'),
   syncGroupFromWitnesses: vi.fn(async () => {}),
   pushKelToAgent: vi.fn(async () => ({ pushed: 1, failed: 0 })),
 };
@@ -139,11 +140,10 @@ describe('create / rename / change-look / retire — one signed door post each (
     expect(slug).toBe('harvest-ally');
     expect(postedRoutes()).toContain('/steward/credentials');
     expect(payloadFor('/steward/credentials')).toEqual({
-      slug: 'harvest-ally',
-      display_name: 'Harvest Ally',
+      name: 'Harvest Ally',
       description: 'Opens the harvest door.',
       criteria: 'Active in the rohe.',
-      look: { icon: 'leaf', background: '#2e7d32' },
+      appearance: { mark: 'icon', icon: 'leaf', background: '#2e7d32' },
     });
   });
 
@@ -152,7 +152,7 @@ describe('create / rename / change-look / retire — one signed door post each (
     await renameCatalogueCredential('harvest-partner', 'Harvest Ally');
     expect(postedRoutes()).toEqual(['/steward/credentials/harvest-partner/rename']);
     expect(payloadFor('/steward/credentials/harvest-partner/rename')).toEqual({
-      display_name: 'Harvest Ally',
+      name: 'Harvest Ally',
     });
   });
 
@@ -161,7 +161,7 @@ describe('create / rename / change-look / retire — one signed door post each (
     await changeCatalogueCredentialLook('harvest-partner', { icon: 'anchor', background: '#01579b' });
     expect(postedRoutes()).toEqual(['/steward/credentials/harvest-partner/appearance']);
     expect(payloadFor('/steward/credentials/harvest-partner/appearance')).toEqual({
-      look: { icon: 'anchor', background: '#01579b' },
+      appearance: { mark: 'icon', icon: 'anchor', background: '#01579b' },
     });
   });
 
@@ -187,12 +187,10 @@ describe('create / rename / change-look / retire — one signed door post each (
       '/steward/credentials/harvest-partner/appearance',
     ]);
     expect(payloadFor('/steward/credentials/harvest-partner/rename')).toEqual({
-      display_name: 'Harvest Ally',
-      description: 'Now opens two doors.',
-      criteria: 'Active for a year.',
+      name: 'Harvest Ally',
     });
     expect(payloadFor('/steward/credentials/harvest-partner/appearance')).toEqual({
-      look: { icon: 'anchor' },
+      appearance: { mark: 'icon', icon: 'anchor' },
     });
   });
 });

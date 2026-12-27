@@ -1,6 +1,6 @@
 <template>
   <q-dialog :model-value="show" @update:model-value="(v) => !v && !busy && emit('close')">
-    <q-card class="catalogue-modal" style="min-width: 520px; max-width: 640px;">
+    <q-card class="catalogue-modal">
       <q-card-section class="modal-header">
         <div class="flex items-center justify-between w-full">
           <div class="flex items-center gap-3">
@@ -36,42 +36,28 @@
         </div>
         <div v-else-if="entries.length === 0" class="muted-row">No credentials defined yet.</div>
 
-        <ul v-else class="catalogue-list">
-          <li
+        <!-- The same card the wallet draws for a held credential, in a row. -->
+        <div v-else class="catalogue-grid">
+          <CredentialCard
             v-for="entry in entries"
             :key="entry.slug"
             class="catalogue-card"
             :class="{ retired: entry.retired }"
             data-test="catalogue-card"
             :data-slug="entry.slug"
-          >
-            <span class="card-mark">
-              <CredentialLookMark :look="entry.look" :icon-size="20" />
-            </span>
-            <span class="card-text">
-              <span class="card-name-row">
-                <span class="card-name">{{ catalogueDisplayName(entry) }}</span>
-                <span class="card-tag">{{ isBuiltinCredential(entry) ? 'Built-in' : 'Credential' }}</span>
-                <span v-if="entry.retired" class="card-tag retired-tag" data-test="retired-tag">Retired</span>
-              </span>
-              <span class="card-slug">{{ entry.slug }}</span>
-              <span v-if="entry.description" class="card-desc">{{ entry.description }}</span>
-            </span>
-            <span class="card-actions">
-              <q-btn
-                outline
-                dense
-                no-caps
-                color="primary"
-                label="Edit"
-                class="px-3"
-                :disable="busy"
-                :data-test="'edit-' + entry.slug"
-                @click="openEdit(entry)"
-              />
-            </span>
-          </li>
-        </ul>
+            :look="entry.look"
+            :name="catalogueDisplayName(entry)"
+            :tag="isBuiltinCredential(entry) ? 'Built-in' : 'Credential'"
+            :status-label="entry.retired ? 'Retired' : ''"
+            status-tone="warning"
+            :service-name="entry.slug"
+            :description="entry.description"
+            action-label="EDIT"
+            :action-test="'edit-' + entry.slug"
+            :action-disabled="busy"
+            @open="openEdit(entry)"
+          />
+        </div>
 
         <div v-if="error" class="error-box" data-test="catalogue-error">
           <XCircle class="w-4 h-4 shrink-0 mt-0.5" />
@@ -170,7 +156,7 @@
 import { ref, computed, watch } from 'vue';
 import { Notify } from 'quasar';
 import { Layers, XCircle, Loader2, AlertTriangle } from 'lucide-vue-next';
-import CredentialLookMark from './CredentialLookMark.vue';
+import CredentialCard from 'components/credential/CredentialCard.vue';
 import CreateCredentialDialog from './CreateCredentialDialog.vue';
 import { useCatalogueManagement } from 'src/composables/useCatalogueManagement';
 import { useCatalogueStore } from 'src/stores/catalogue';
@@ -243,10 +229,27 @@ function onEditorDelete() {
 async function onCreate(draft: CatalogueDraft) {
   editorError.value = null;
   try {
-    await createCatalogueCredential(draft);
+    const slug = await createCatalogueCredential(draft);
     Notify.create({ type: 'positive', message: `Created “${draft.displayName.trim()}”.` });
-    await catalogue.refresh();
     showEditor.value = false;
+    void catalogue.settle(
+      (entries) =>
+        entries.some((e) => e.slug === slug)
+          ? entries
+          : [
+              ...entries,
+              {
+                slug,
+                displayName: draft.displayName.trim(),
+                description: draft.description.trim(),
+                ...(draft.criteria?.trim() ? { criteria: draft.criteria.trim() } : {}),
+                look: draft.look,
+                builtin: false,
+                retired: false,
+              },
+            ],
+      (entries) => entries.some((e) => e.slug === slug),
+    );
   } catch (err) {
     editorError.value = err instanceof Error ? err.message : String(err);
   }
@@ -279,9 +282,21 @@ async function onSave(slug: string, draft: CatalogueDraft) {
   try {
     await updateCatalogueCredential(slug, update);
     Notify.create({ type: 'positive', message: 'Credential updated.' });
-    await catalogue.refresh();
     showEditor.value = false;
     editingEntry.value = null;
+    // Show the saved change now; the gateway republishes a moment later.
+    const saved: CatalogueEntry = {
+      ...entry,
+      ...(update.displayName !== undefined ? { displayName: update.displayName.trim() } : {}),
+      ...(update.look !== undefined ? { look: update.look } : {}),
+    };
+    void catalogue.settle(
+      (entries) => entries.map((e) => (e.slug === slug ? saved : e)),
+      (entries) => {
+        const e = entries.find((x) => x.slug === slug);
+        return !!e && e.displayName === saved.displayName && looksEqual(e.look, saved.look);
+      },
+    );
   } catch (err) {
     editorError.value = err instanceof Error ? err.message : String(err);
   }
@@ -340,8 +355,18 @@ async function confirmDelete() {
           ? `Revoked and deleted “${catalogueDisplayName(entry)}”.`
           : `Retired “${catalogueDisplayName(entry)}”.`,
     });
-    await catalogue.refresh();
+    const gone = mode.value === 'revoke';
     deletingEntry.value = null;
+    void catalogue.settle(
+      (entries) =>
+        gone
+          ? entries.filter((e) => e.slug !== entry.slug)
+          : entries.map((e) => (e.slug === entry.slug ? { ...e, retired: true } : e)),
+      (entries) => {
+        const e = entries.find((x) => x.slug === entry.slug);
+        return gone ? !e : !e || e.retired;
+      },
+    );
   } else {
     deleteError.value = result.message;
   }
@@ -364,36 +389,19 @@ watch(
 .modal-header.danger { background: #b91c1c; }
 .intro { font-size: 0.82rem; color: var(--matou-muted-foreground, #6b7280); margin-bottom: 0.85rem; }
 .muted-row { display: flex; align-items: center; gap: 0.5rem; font-size: 0.85rem; color: var(--matou-muted-foreground, #6b7280); padding: 0.75rem 0; }
-.catalogue-list { display: flex; flex-direction: column; gap: 0.6rem; list-style: none; margin: 0; padding: 0; }
-.catalogue-card {
-  display: flex;
-  align-items: flex-start;
-  gap: 0.75rem;
-  padding: 0.75rem;
-  border: 1px solid var(--matou-border, #e5e7eb);
-  border-radius: 0.65rem;
+/* A wide dialog: the catalogue is a row of credential cards, laid out on the
+   wallet Credentials tab's grid so the two read as one. */
+.catalogue-modal { width: min(1040px, 92vw); max-width: 92vw !important; }
+.catalogue-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 220px));
+  gap: 12px;
+  align-items: stretch;
+}
+@media (max-width: 480px) {
+  .catalogue-grid { grid-template-columns: 1fr; }
 }
 .catalogue-card.retired { opacity: 0.6; }
-.card-mark { width: 40px; height: 40px; border-radius: 0.55rem; overflow: hidden; flex-shrink: 0; }
-.card-text { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 0.15rem; }
-.card-name-row { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
-.card-name { font-weight: 600; font-size: 0.92rem; }
-.card-tag {
-  font-size: 0.65rem;
-  text-transform: uppercase;
-  letter-spacing: 0.03em;
-  padding: 0.1rem 0.4rem;
-  border-radius: 0.3rem;
-  background: var(--matou-secondary, #f1f5f9);
-  /* Text on the brand-tinted secondary surface uses secondary-foreground (the
-     token paired with it), which clears AA on a warm brand where
-     muted-foreground on secondary would not (#888). */
-  color: var(--matou-secondary-foreground, #334155);
-}
-.card-tag.retired-tag { background: #fde68a; color: #92400e; }
-.card-slug { font-size: 0.72rem; font-family: monospace; color: var(--matou-muted-foreground, #94a3b8); }
-.card-desc { font-size: 0.8rem; color: var(--matou-muted-foreground, #6b7280); }
-.card-actions { display: flex; flex-direction: column; gap: 0.1rem; flex-shrink: 0; }
 .error-box {
   display: flex;
   gap: 0.5rem;

@@ -55,7 +55,7 @@
 
     <!-- Card list view (the only view in a Coa build) -->
     <div v-else-if="!showGraph" class="cards-grid">
-      <WalletCredentialCard
+      <CredentialCard
         v-for="cred in filteredCredentials"
         :key="cred.said"
         :credential="cred"
@@ -194,7 +194,8 @@ import { isCoaBuild } from 'src/kit/build';
 import { KIT } from 'src/generated/kit';
 import kitLogo from 'src/assets/kit/logo.png';
 import CredentialDetailDialog from './CredentialDetailDialog.vue';
-import WalletCredentialCard from './WalletCredentialCard.vue';
+import CredentialCard from 'components/credential/CredentialCard.vue';
+import { useCatalogueLook } from 'src/composables/useCatalogueLook';
 
 const walletStore = useWalletStore();
 const profilesStore = useProfilesStore();
@@ -208,9 +209,14 @@ const showGraph = computed(() => !isCoa && viewMode.value === 'graph');
 const selectedCredential = ref<WalletCredential | null>(null);
 const showRevoked = ref(false);
 
+// Each credential wears its community's current catalogue name and look, so the
+// wallet shows what the Credentials catalogue shows.
+const { dress } = useCatalogueLook();
+const dressedCredentials = computed(() => walletStore.credentials.map(dress));
+
 const filteredCredentials = computed(() => {
-  if (showRevoked.value) return walletStore.credentials;
-  return walletStore.credentials.filter((c) => !isRevoked(c.status));
+  if (showRevoked.value) return dressedCredentials.value;
+  return dressedCredentials.value.filter((c) => !isRevoked(c.status));
 });
 
 // Graph layout — responsive to container size

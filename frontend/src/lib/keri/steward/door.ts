@@ -7,14 +7,19 @@
  * session, no cookie, no stored key (ADR 0236 §6):
  *
  *   1. Challenge — GET a single-use challenge minted for the door's own address.
- *   2. Sign — sign the challenge with a CURRENT signer key of the community
- *      group AID (the identifier `getOrgAidName()` resolves and
- *      `syncGroupFromWitnesses` keeps current). The standing check is key-state
- *      only: a current signer of the group AID is a steward, nobody else opens
- *      it. This is NOT a new key — it reuses the existing group-AID signer.
- *   3. Send — POST the signed challenge plus the act's payload to the act route.
- *      The gateway verifies the signature against the group AID's current
- *      signing keys and names the steward's AID in its audit log.
+ *   2. Sign — sign the challenge AS THE STEWARD'S OWN AID (their member AID in
+ *      the community group, `KERIClient.groupMemberAid`), with that AID's
+ *      current key. The gateway's standing check is key-state only: the claimed
+ *      AID is a steward when one of ITS current signing keys is among the group
+ *      AID's current signing keys. The group AID itself is refused
+ *      (`not_steward` — "the group itself is not a member of itself"), so the
+ *      proof never names the group. This is NOT a new key.
+ *   3. Send — POST the act's payload to the act route with the proof in three
+ *      headers ({@link STEWARD_PROOF_HEADERS}). The proof NEVER rides in the
+ *      body: the gateway's middleware reads it without consuming the body the
+ *      verb handler still needs, and a body-borne proof is answered
+ *      `401 steward_proof_required`. The gateway verifies the signature against
+ *      the steward AID's current key and names that AID in its audit log.
  *
  * Each act opens its OWN door; a challenge is single-use. The mechanics mirror
  * the spaces door (`src/lib/spaces/door.ts`, idss #1608): a fetched challenge, a
@@ -24,8 +29,9 @@
  * each constant / path builder is the one place to re-point, and the route-pin
  * test (`tests/scripts/issue-883-steward-routes.test.ts`, this repo's #883)
  * checks every app call against the idss route fixture so a drift fails here
- * rather than live. The signed-message prefix stays the idss-settled bound
- * form (ADR 0236 §5).
+ * rather than live. The proof headers and the signed-message prefix are copied
+ * from idss `internal/controlapi/idip_steward_door.go` and
+ * `internal/keriauth/challenge.go` — not guessed.
  */
 
 import { DoorRefused, DoorUnreachable } from './errors';
@@ -96,12 +102,27 @@ export function rosterStatePath(aid: string, state: RosterState): string {
 }
 
 /**
- * The door-bound signing prefix (spec §4; sibling of `idss-idp:` for sign-in and
- * `idss-panel-signout:` for the panel take-back, ADR 0236 §5). It binds the
- * bytes to THIS act so a signature harvested at one door can never be replayed
- * at another, and vice versa.
+ * The signing prefix. The steward door verifies with the gateway's shared
+ * `keriauth.DoorVerifier`, whose bound message is always
+ * `idss-idp:<door url>:<aid>:<nonce>` (idss `keriauth.SignedMessagePrefix`) —
+ * the same prefix the sign-in and spaces doors sign. What binds a signature to
+ * THIS door is the door URL inside the message (`<api_url>/steward`), not a
+ * door-specific prefix: a signature made for another door names another
+ * address and is worthless here (ADR 0236 §5).
  */
-export const STEWARD_DOOR_MESSAGE_PREFIX = 'idss-steward:';
+export const STEWARD_DOOR_MESSAGE_PREFIX = 'idss-idp:';
+
+/**
+ * The three headers the steward proof rides in (idss
+ * `idip_steward_door.go`: HeaderStewardAID / HeaderStewardChallenge /
+ * HeaderStewardResponse). The gateway names them in its CORS grant, so a
+ * cross-origin wallet build may send them.
+ */
+export const STEWARD_PROOF_HEADERS = {
+  aid: 'X-Idss-Steward-Aid',
+  challenge: 'X-Idss-Steward-Challenge',
+  response: 'X-Idss-Steward-Response',
+} as const;
 
 /** The single-use challenge the door mints (snake_case on the wire). */
 export interface StewardChallenge {
@@ -113,9 +134,9 @@ export interface StewardChallenge {
   expiresAt: string;
 }
 
-/** The proof the door carries: the group AID and its signature over the bound message. */
+/** The proof the door carries: the steward's AID and its signature over the bound message. */
 export interface StewardProof {
-  /** The community group AID whose current signing key signed the challenge. */
+  /** The steward's OWN AID (a group member), whose current key signed the challenge. */
   aid: string;
   challenge_id: string;
   /** The qb64 signature over {@link stewardBoundMessage}. */
@@ -138,9 +159,12 @@ export interface DoorHandle {
 export interface StewardDoorDeps {
   /** The descriptor's `api_url` — the steward API root `https://<apex>/api/v1/idip`. */
   apiUrl: string;
-  /** The community group AID prefix — the signer the door admits (a steward). */
+  /**
+   * The steward's OWN AID — their member AID in the community group
+   * (`KERIClient.groupMemberAid`), NOT the group AID, which the gateway refuses.
+   */
   aid: string;
-  /** Sign a UTF-8 message with the group AID's current key → qb64 signature. */
+  /** Sign a UTF-8 message with that AID's current key → qb64 signature. */
   sign(message: string): Promise<string>;
   /** Injectable fetch for tests; defaults to the global. */
   fetchImpl?: typeof fetch;
@@ -153,7 +177,7 @@ function base(apiUrl: string): string {
 
 /**
  * The door-bound message the steward's wallet signs:
- *   idss-steward:<door url>:<aid>:<challenge>
+ *   idss-idp:<door url>:<aid>:<challenge>
  * Bound to the door's own address (a signature harvested by a fake door is
  * worthless at the real one) and carrying the single-use challenge nonce.
  */
@@ -195,7 +219,9 @@ export async function fetchStewardChallenge(
 }
 
 /**
- * POST a signed act to the door and map the answer. A 2xx resolves with the
+ * POST a signed act to the door and map the answer. The proof goes in the
+ * {@link STEWARD_PROOF_HEADERS}; the body is the verb's own payload and nothing
+ * else. A 2xx resolves with the
  * JSON body (or `undefined` when empty). Every non-2xx is a {@link DoorRefused}
  * carrying the gateway's own `{code, message}` — read defensively, a body that
  * will not parse still refuses with the HTTP status. A thrown fetch is
@@ -211,8 +237,13 @@ async function postToDoor<T>(
   try {
     res = await fetchImpl(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ proof, ...payload }),
+      headers: {
+        'Content-Type': 'application/json',
+        [STEWARD_PROOF_HEADERS.aid]: proof.aid,
+        [STEWARD_PROOF_HEADERS.challenge]: proof.challenge_id,
+        [STEWARD_PROOF_HEADERS.response]: proof.response,
+      },
+      body: JSON.stringify(payload),
     });
   } catch (err) {
     throw new DoorUnreachable(err instanceof Error ? err.message : String(err));
@@ -241,8 +272,8 @@ async function postToDoor<T>(
 }
 
 /**
- * Open the steward door for one act: fetch a challenge and sign it with the
- * group AID's current key, returning a {@link DoorHandle} to post the act. The
+ * Open the steward door for one act: fetch a challenge and sign it as the
+ * steward's own AID, returning a {@link DoorHandle} to post the act. The
  * challenge is single-use, so each act calls `openDoor` again.
  *
  * Throws {@link DoorUnreachable} when the descriptor names no steward API url or

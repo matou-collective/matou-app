@@ -45,9 +45,9 @@ function deps(fetchImpl: typeof fetch, sign: StewardDoorDeps['sign']): StewardDo
 }
 
 describe('stewardBoundMessage', () => {
-  it('binds to the door address, the aid and the nonce with the steward prefix', () => {
+  it('binds to the door address, the aid and the nonce with the gateway idss-idp prefix', () => {
     expect(stewardBoundMessage(DOOR, ORG_AID, 'nonce-123')).toBe(
-      `idss-steward:${DOOR}:${ORG_AID}:nonce-123`,
+      `idss-idp:${DOOR}:${ORG_AID}:nonce-123`,
     );
   });
 });
@@ -79,19 +79,22 @@ describe('fetchStewardChallenge', () => {
 });
 
 describe('openDoor', () => {
-  it('fetches a challenge, signs the door-bound message, and posts the proof + payload', async () => {
+  it('fetches a challenge, signs the door-bound message, and posts the proof headers + payload', async () => {
     const signer = recordingSigner();
     const fetchImpl = vi.fn(async (url: string, init?: RequestInit) => {
       if (url.endsWith(CHALLENGE_PATH)) {
         return new Response(JSON.stringify(challengeResponse), { status: 200 });
       }
       expect(url).toBe(API_URL + DIRECTORY_CREDENTIALS_PATH);
+      // The proof rides in the gateway's three headers, NEVER the body
+      // (idss idip_steward_door.go): the body is the verb's own.
+      const headers = new Headers(init!.headers);
+      expect(headers.get('X-Idss-Steward-Aid')).toBe(ORG_AID);
+      expect(headers.get('X-Idss-Steward-Challenge')).toBe('nonce-123');
+      expect(headers.get('X-Idss-Steward-Response')).toBe('0BStubSignatureQb64');
       const sent = JSON.parse(init!.body as string);
-      expect(sent).toEqual({
-        proof: { aid: ORG_AID, challenge_id: 'nonce-123', response: '0BStubSignatureQb64' },
-        said: 'ECredSaid',
-        credential: '-cesr-bytes-',
-      });
+      expect(sent).toEqual({ said: 'ECredSaid', credential: '-cesr-bytes-' });
+      expect(sent).not.toHaveProperty('proof');
       return new Response(JSON.stringify({ accepted: true }), { status: 200 });
     });
 
@@ -100,7 +103,7 @@ describe('openDoor', () => {
 
     expect(result).toEqual({ accepted: true });
     // Signed over the door the CHALLENGE named, not the act route (ADR 0236 §5).
-    expect(signer.signed).toEqual([`idss-steward:${DOOR}:${ORG_AID}:nonce-123`]);
+    expect(signer.signed).toEqual([`idss-idp:${DOOR}:${ORG_AID}:nonce-123`]);
   });
 
   it('resolves undefined for an empty 2xx (e.g. a 204 roster write)', async () => {
@@ -213,7 +216,7 @@ describe('KERIClient.signGroupMemberChallenge', () => {
       return [{ qb64: '0BGroupMemberSig' }];
     });
     const { kc, get } = clientWith(groupHab, sign as unknown as (...a: unknown[]) => unknown);
-    const sig = await kc.signGroupMemberChallenge(GROUP, `idss-steward:door:${GROUP}:n1`);
+    const sig = await kc.signGroupMemberChallenge(GROUP, `idss-idp:door:${GROUP}:n1`);
     expect(sig).toBe('0BGroupMemberSig');
     expect(get).toHaveBeenCalledWith(GROUP);
   });

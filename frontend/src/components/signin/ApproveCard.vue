@@ -180,7 +180,7 @@
         :data-kind="view.credential.slug || view.credential.kindLabel.toLowerCase()"
       >
         <div class="text-xs uppercase tracking-wide text-muted-foreground">What will be shown</div>
-        <WalletCredentialCard v-bind="view.credential.card">
+        <CredentialCard v-bind="shownCard">
           <template #action="{ painted }">
             <p v-if="unlocking" class="cred-guard" data-field="unlock-guard">
               That computer will be able to approve people, issue and revoke credentials, and see who's
@@ -198,7 +198,7 @@
               {{ unlocking ? 'Unlock' : 'Approve' }}
             </button>
           </template>
-        </WalletCredentialCard>
+        </CredentialCard>
       </div>
     </div>
 
@@ -304,7 +304,9 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import MBtn from '../base/MBtn.vue';
-import WalletCredentialCard from '../wallet/WalletCredentialCard.vue';
+import CredentialCard from '../credential/CredentialCard.vue';
+import { useCatalogueLook } from 'src/composables/useCatalogueLook';
+import { credentialCardServiceName } from 'src/lib/walletCredential';
 import type { ApproveCardView } from 'src/lib/signin/view';
 import type { RefusalCopy } from 'src/lib/signin/refusal';
 import type { SigninForm, SigninPhase } from 'src/composables/useSignin';
@@ -326,6 +328,22 @@ const props = defineProps<{
   armed?: boolean;
 }>();
 
+// The credential wears its community's current catalogue name and look — the
+// same card the wallet's Credentials tab draws for it.
+const { dress } = useCatalogueLook();
+const shownCard = computed(() => {
+  const card = props.view?.credential?.card;
+  if (!card) return undefined;
+  const credential = dress(card.credential);
+  if (credential === card.credential) return card;
+  return {
+    ...card,
+    credential,
+    name: credential.display?.name || card.name,
+    serviceName: credentialCardServiceName(credential),
+  };
+});
+
 /** The card is in its unlock form (PU-A4 / PU-A4d). */
 const unlocking = computed(() => props.form === 'unlock');
 /** The card itself is on screen: its face, or its face dimmed while proving. */
@@ -345,7 +363,7 @@ defineEmits<{
 
 <style scoped>
 /* Approve, at the foot of the credential card. The card's own button idiom
-   (WalletCredentialCard .cred-open — dark, square, uppercase monospace), made
+   (CredentialCard .cred-open — dark, square, uppercase monospace), made
    the full width of the card and a thumb's height: it is the screen's one
    primary act. On a painted card it inverts the card's own pair — the ink (the
    WCAG pick against the card's colour) as its ground, the card's colour as its

@@ -79,22 +79,54 @@ describe('resolveCatalogueSchema', () => {
 });
 
 describe('buildCatalogueAttributes', () => {
-  it('bakes the catalogue display name and community name', () => {
-    const entry = { displayName: 'Harvest Partner', look: {} };
+  const LOGO = { url: 'https://whakatohea.idss.nz/brand/logo', digest: 'a'.repeat(64) };
+
+  it('bakes the idss committee shape: communityName, the slug as `committee`, and a named display', () => {
+    const entry = { slug: 'harvest-partner', displayName: 'Harvest Partner', look: {} };
+    // No top-level `name`: the committee schema is closed (additionalProperties
+    // false) and the name lives in `display.name`, which the schema REQUIRES.
     expect(buildCatalogueAttributes(entry, 'Whakatōhea')).toEqual({
       communityName: 'Whakatōhea',
-      name: 'Harvest Partner',
+      committee: 'harvest-partner',
+      display: { name: 'Harvest Partner' },
     });
   });
 
-  it('bakes a non-empty look into the issued ACDC, drops an empty one', () => {
-    const withLook = buildCatalogueAttributes(
-      { displayName: 'Harvest Partner', look: { background: '#112233' } },
+  it('a community-logo mark bakes the community logo as the image, pinned by digest', () => {
+    const attrs = buildCatalogueAttributes(
+      { slug: 'kaitiaki', displayName: 'Kaitiaki', look: { background: '#0F766E' } },
       'Whakatōhea',
+      LOGO,
     );
-    expect(withLook.display).toEqual({ background: '#112233' });
-    const noLook = buildCatalogueAttributes({ displayName: 'X', look: {} }, 'Whakatōhea');
-    expect(noLook).not.toHaveProperty('display');
+    expect(attrs.display).toEqual({ name: 'Kaitiaki', background: '#0f766e', image: LOGO });
+  });
+
+  it('an icon mark bakes the icon and never the logo', () => {
+    const attrs = buildCatalogueAttributes(
+      { slug: 'kaitiaki', displayName: 'Kaitiaki', look: { icon: 'leaf', background: '#112233' } },
+      'Whakatōhea',
+      LOGO,
+    );
+    expect(attrs.display).toEqual({ name: 'Kaitiaki', icon: 'leaf', background: '#112233' });
+  });
+
+  it('an image mark bakes its own image, not the logo', () => {
+    const own = { url: 'https://x/credential-images/b.png', digest: 'b'.repeat(64) };
+    const attrs = buildCatalogueAttributes(
+      { slug: 'kaitiaki', displayName: 'Kaitiaki', look: { image: own } },
+      'Whakatōhea',
+      LOGO,
+    );
+    expect(attrs.display).toEqual({ name: 'Kaitiaki', image: own });
+  });
+
+  it('a logo mark with no resolvable logo still bakes the named display (the wallet falls back)', () => {
+    const attrs = buildCatalogueAttributes(
+      { slug: 'kaitiaki', displayName: 'Kaitiaki', look: {} },
+      'Whakatōhea',
+      null,
+    );
+    expect(attrs.display).toEqual({ name: 'Kaitiaki' });
   });
 });
 

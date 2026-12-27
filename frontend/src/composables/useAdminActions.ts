@@ -12,11 +12,13 @@ import { fetchOrgConfig } from 'src/api/config';
 import { getCommunityDescriptor, getMembershipSchemaSaid, getCredentialCatalogue } from 'src/lib/clientConfig';
 import { BACKEND_KIND_IDSS, ADMINISTRATOR_SLUG, MEMBERSHIP_SLUG, type CatalogueEntry } from 'src/lib/descriptor';
 import { IDSS_STEWARD_APP_ROLE } from 'src/lib/spaces/steward';
+import { resolveCommunityLogoRef } from 'src/lib/credentialAppearance';
 import {
   REVOKE_CHECK_PATH,
   readFloorAnswer,
   resolveCatalogueSchema,
   buildCatalogueAttributes,
+  usesCommunityLogo,
 } from 'src/lib/keri/steward/catalogueIssue';
 import {
   CATALOGUE_CREATE_PATH,
@@ -26,6 +28,7 @@ import {
   catalogueDeletePath,
   isDeletable,
   buildCreatePayload,
+  deriveSlug,
   buildRenamePayload,
   buildAppearancePayload,
   touchesAppearance,
@@ -288,10 +291,12 @@ export function useAdminActions() {
     const orgAid = await getOrgAidName();
     return openDoor({
       apiUrl: apiUrl ?? '',
-      aid: orgAid,
-      // The group AID signs with its CURRENT member key, resolved via
-      // identifiers().get() (a list() summary has no `group` keeper block, so
-      // the personal-AID getSigner cannot sign for a group AID).
+      // The proof names the steward's OWN AID (their member AID in the group):
+      // the gateway refuses the group AID itself and reads standing from the
+      // member's current key being among the group's signing keys.
+      aid: await keriClient.groupMemberAid(orgAid),
+      // Signed with that member's current key, reached through the group hab
+      // via identifiers().get() (a list() summary has no `group` keeper block).
       sign: (message: string) => keriClient.signGroupMemberChallenge(orgAid, message),
     });
   }
@@ -409,7 +414,15 @@ export function useAdminActions() {
               },
               'Member',
             )
-          : buildCatalogueAttributes(entry, communityName);
+          : buildCatalogueAttributes(
+              entry,
+              communityName,
+              // A community-logo mark bakes the logo itself, pinned by digest;
+              // best-effort — no logo, no image, the issue still goes ahead.
+              usesCommunityLogo(entry.look)
+                ? await resolveCommunityLogoRef(descriptor.api_url ?? '')
+                : null,
+            );
 
       const orgRegistryId = await resolveIssuingRegistry(orgName);
       const credResult = await keriClient.issueCredential(
@@ -626,8 +639,10 @@ export function useAdminActions() {
       processingStep.value = `Creating ${draft.displayName.trim()}...`;
       const payload = buildCreatePayload(draft);
       const door = await openCatalogueDoor();
-      await door.post(CATALOGUE_CREATE_PATH, payload);
-      return payload.slug as string;
+      // The gateway derives the slug from the name and answers with the created
+      // definition; its slug is the truth, the local derivation the fallback.
+      const created = await door.post<{ slug?: string } | undefined>(CATALOGUE_CREATE_PATH, payload);
+      return created?.slug || deriveSlug(draft.displayName.trim());
     } catch (err) {
       error.value = userFacingMessage(err);
       console.error('[AdminActions] createCatalogueCredential failed:', err);
@@ -853,15 +868,7 @@ export function useAdminActions() {
     }
     if (descriptor.backend_kind !== BACKEND_KIND_IDSS) return;
 
-    const orgAid = await getOrgAidName();
-    const door = await openDoor({
-      apiUrl: descriptor.api_url ?? '',
-      aid: orgAid,
-      // The group AID signs the challenge with its CURRENT member key (as the
-      // credential push does) — the standing check is key-state only, so a
-      // current signer of the group AID is a steward and nobody else opens it.
-      sign: (message: string) => keriClient.signGroupMemberChallenge(orgAid, message),
-    });
+    const door = await openStewardDoor(descriptor.api_url ?? '');
     await door.post(rosterStatePath(memberAid, state), {});
     console.log(`[AdminActions] Wrote roster state '${state}' for`, memberAid);
   }

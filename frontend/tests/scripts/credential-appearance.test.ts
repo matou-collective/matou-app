@@ -12,6 +12,8 @@ import {
   normalizeDigest,
   sha256Hex,
   loadVerifiedImage,
+  communityLogoUrl,
+  resolveCommunityLogoRef,
 } from '../../src/lib/credentialAppearance';
 
 describe('parseCredentialDisplay', () => {
@@ -196,5 +198,53 @@ describe('loadVerifiedImage', () => {
     vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('network'));
     const url = await loadVerifiedImage({ url: 'http://x/miss.png', digest: 'a'.repeat(64) });
     expect(url).toBeNull();
+  });
+});
+
+describe('the community logo as a credential mark', () => {
+  const API_URL = 'https://whakatohea.idss.nz/api/v1/idip';
+  const bytes = new TextEncoder().encode('LOGO-bytes-unique-7');
+
+  function logoResponse(ok = true) {
+    return {
+      ok,
+      headers: { get: () => 'image/png' },
+      arrayBuffer: async () => bytes.buffer.slice(0),
+    } as unknown as Response;
+  }
+
+  it('the logo is served at <apex>/brand/logo — the origin of api_url', () => {
+    expect(communityLogoUrl(API_URL)).toBe('https://whakatohea.idss.nz/brand/logo');
+    expect(communityLogoUrl('')).toBeNull();
+    expect(communityLogoUrl('not a url')).toBeNull();
+  });
+
+  it('fetches the logo and returns its URL + sha256 digest, ready to bake', async () => {
+    const fetchImpl = vi.fn(async () => logoResponse());
+    const ref = await resolveCommunityLogoRef(API_URL, fetchImpl as unknown as typeof fetch);
+    expect(fetchImpl).toHaveBeenCalledWith('https://whakatohea.idss.nz/brand/logo', expect.anything());
+    expect(ref).toEqual({
+      url: 'https://whakatohea.idss.nz/brand/logo',
+      digest: await sha256Hex(bytes.buffer),
+    });
+  });
+
+  it('seeds the verified-image cache, so the issuing wallet shows it without a second fetch', async () => {
+    const fetchImpl = vi.fn(async () => logoResponse());
+    const ref = await resolveCommunityLogoRef(API_URL, fetchImpl as unknown as typeof fetch);
+    const spy = vi.spyOn(globalThis, 'fetch');
+    expect(await loadVerifiedImage(ref!)).toMatch(/^data:image\/png;base64,/);
+    expect(spy).not.toHaveBeenCalled();
+    spy.mockRestore();
+  });
+
+  it('resolves null (never throws) when the community has no logo or is unreachable', async () => {
+    const missing = vi.fn(async () => logoResponse(false));
+    expect(await resolveCommunityLogoRef(API_URL, missing as unknown as typeof fetch)).toBeNull();
+    const down = vi.fn(async () => {
+      throw new TypeError('Failed to fetch');
+    });
+    expect(await resolveCommunityLogoRef(API_URL, down as unknown as typeof fetch)).toBeNull();
+    expect(await resolveCommunityLogoRef('', missing as unknown as typeof fetch)).toBeNull();
   });
 });

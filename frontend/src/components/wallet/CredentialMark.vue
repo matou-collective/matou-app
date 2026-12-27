@@ -8,7 +8,19 @@
     <template v-if="hasDisplay">
       <img v-if="showImage && imageUrl" :src="imageUrl" :alt="markAlt" class="mark-image" />
       <component v-else-if="showIcon" :is="iconComponent" :size="iconSize" />
-      <!-- Membership: the community logo if the image carried it; else the seal. -->
+      <!-- A styled credential with neither icon nor image wears the community
+           logo mark (idss: an absent mark reads as `logo`). A credential issued
+           before the app baked the logo as its image carries none, so one from
+           THIS community draws the community's own logo; one from any other
+           issuer keeps the seal — never another community's credential under
+           this community's logo. -->
+      <img
+        v-else-if="isOwnCommunity"
+        :src="kitLogo"
+        alt=""
+        class="mark-logo"
+        data-test="mark-community-logo"
+      />
       <BadgeCheck v-else :size="iconSize" />
     </template>
 
@@ -34,6 +46,9 @@ import {
   EVENT_ATTENDANCE_SCHEMA_SAID,
 } from 'src/composables/useAdminActions';
 import { useCredentialAppearance } from 'src/composables/useCredentialAppearance';
+import { getActivePinia } from 'pinia';
+import { useAppStore } from 'stores/app';
+import kitLogo from 'src/assets/kit/logo.png';
 
 const props = withDefaults(
   defineProps<{
@@ -53,6 +68,14 @@ const {
   showImage,
   showIcon,
 } = useCredentialAppearance(credRef);
+
+// The card is also drawn where no store is installed (the sign-in approve card
+// in isolation), so the org AID is read only when a store is there; without
+// one the mark keeps the seal.
+const appStore = getActivePinia() ? useAppStore() : null;
+const isOwnCommunity = computed(
+  () => !!appStore?.orgAid && props.credential.issuerAid === appStore.orgAid,
+);
 
 const markAlt = computed(() => props.credential.display?.name || 'Credential');
 
@@ -99,5 +122,14 @@ const legacyMaterialIcon = computed(() => {
   width: 100%;
   height: 100%;
   object-fit: cover;
+}
+
+/* The logo is a wide mark: contained, never cropped. */
+.mark-logo {
+  width: 100%;
+  height: 100%;
+  padding: 2px;
+  box-sizing: border-box;
+  object-fit: contain;
 }
 </style>

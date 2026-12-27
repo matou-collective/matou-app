@@ -56,7 +56,7 @@ vi.mock('stores/identity', () => ({
 vi.mock('stores/app', () => ({ useAppStore: () => ({ orgAid: '' }) }));
 
 import CredentialsTab from 'src/components/wallet/CredentialsTab.vue';
-import WalletCredentialCard from 'src/components/wallet/WalletCredentialCard.vue';
+import CredentialCard from 'src/components/credential/CredentialCard.vue';
 
 function makeCred(overrides: Partial<WalletCredential> = {}): WalletCredential {
   return {
@@ -77,7 +77,7 @@ function makeCred(overrides: Partial<WalletCredential> = {}): WalletCredential {
 }
 
 const CardStub = defineComponent({
-  name: 'WalletCredentialCard',
+  name: 'CredentialCard',
   props: { credential: { type: Object, required: true } },
   template: '<div class="card-stub" />',
 });
@@ -88,7 +88,7 @@ function mountTab() {
   return mount(CredentialsTab, {
     global: {
       stubs: {
-        WalletCredentialCard: CardStub,
+        CredentialCard: CardStub,
         CredentialDetailDialog: DialogStub,
       },
     },
@@ -132,9 +132,9 @@ describe('CredentialsTab — Coa gate (#622)', () => {
   });
 });
 
-describe('WalletCredentialCard — control-panel shape (#622)', () => {
+describe('CredentialCard — control-panel shape (#622)', () => {
   const mountCard = (props: Record<string, unknown>) =>
-    mount(WalletCredentialCard, {
+    mount(CredentialCard, {
       props: {
         name: 'Finance komiti',
         tag: 'Received',

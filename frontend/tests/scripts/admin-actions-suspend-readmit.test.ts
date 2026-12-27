@@ -101,6 +101,7 @@ vi.mock('src/lib/keri/client', () => {
     revokeCredential: revoke,
     exportCredential: vi.fn(async () => 'CESR-BYTES'),
     signGroupMemberChallenge: vi.fn(async () => 'SIG'),
+    groupMemberAid: vi.fn(async () => 'ESTEWARDMEMBER'),
     pushKelToAgent: vi.fn(async () => ({ pushed: 1, failed: 0 })),
   };
   return { useKERIClient: () => keri };

@@ -37,6 +37,9 @@ export interface WalletCredential {
   committee: string;
   // IDSS "look" (a.display), if the community styled the credential
   display?: CredentialDisplay;
+  /** The community catalogue slug this credential was matched to, when the
+   *  wallet dressed it in its catalogue entry (credentialCatalogueLook). */
+  catalogueSlug?: string;
 }
 
 /** A schema's title and description, keyed by schema SAID. */
@@ -208,8 +211,8 @@ export function credentialStatusLabel(status: string): string {
  * "services know it as" line. Legacy (Mātou-schema) credentials have none.
  */
 export function credentialCardServiceName(
-  cred: Pick<WalletCredential, 'display' | 'committee' | 'role'>,
+  cred: Pick<WalletCredential, 'display' | 'committee' | 'role' | 'catalogueSlug'>,
 ): string {
   if (!cred.display && !cred.committee) return '';
-  return cred.committee || cred.role || '';
+  return cred.committee || cred.catalogueSlug || cred.role || '';
 }

@@ -67,6 +67,7 @@ const keriClientMock = {
   grantCredential: vi.fn(async () => ({ said: 'ENEWCRED' })),
   exportCredential: vi.fn(async () => 'CESR-BYTES'),
   signGroupMemberChallenge: vi.fn(async () => '0BSig'),
+  groupMemberAid: vi.fn(async () => 'ESTEWARDMEMBER'),
   syncGroupFromWitnesses,
   pushKelToAgent: vi.fn(async () => ({ pushed: 1, failed: 0 })),
 };
